@@ -397,6 +397,10 @@ impl BlockInfo {
         let size = u32::from_le_bytes(size_buffer);
         if size == 0 {
             Ok(BlockInfo::EndMark)
+        } else if size == BLOCK_UNCOMPRESSED_SIZE_BIT {
+            // A block holds at least one byte and only a plain zero ends the frame, so a zero
+            // size with the uncompressed flag set is malformed.
+            Err(Error::InvalidBlockInfo)
         } else if size & BLOCK_UNCOMPRESSED_SIZE_BIT != 0 {
             Ok(BlockInfo::Uncompressed(size & !BLOCK_UNCOMPRESSED_SIZE_BIT))
         } else {
@@ -406,7 +410,9 @@ impl BlockInfo {
 
     pub(crate) fn write(&self, mut output: &mut [u8]) -> Result<usize, Error> {
         let value = match self {
-            BlockInfo::Compressed(len) if *len == 0 => return Err(Error::InvalidBlockInfo),
+            BlockInfo::Compressed(len) | BlockInfo::Uncompressed(len) if *len == 0 => {
+                return Err(Error::InvalidBlockInfo)
+            }
             BlockInfo::Compressed(len) | BlockInfo::Uncompressed(len)
                 if *len & BLOCK_UNCOMPRESSED_SIZE_BIT != 0 =>
             {
@@ -424,6 +430,22 @@ impl BlockInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_size_uncompressed_block_is_rejected() {
+        assert!(matches!(
+            BlockInfo::read(&0u32.to_le_bytes()),
+            Ok(BlockInfo::EndMark)
+        ));
+        assert!(matches!(
+            BlockInfo::read(&BLOCK_UNCOMPRESSED_SIZE_BIT.to_le_bytes()),
+            Err(Error::InvalidBlockInfo)
+        ));
+        assert!(matches!(
+            BlockInfo::Uncompressed(0).write(&mut [0u8; BLOCK_INFO_SIZE]),
+            Err(Error::InvalidBlockInfo)
+        ));
+    }
 
     #[test]
     fn legacy_frames_read_back_as_max_8mb() {
