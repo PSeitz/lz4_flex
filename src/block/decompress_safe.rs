@@ -226,9 +226,9 @@ pub(crate) fn decompress_internal<const USE_DICT: bool, S: Sink>(
         }
 
         // could be skipped with unchecked-decode
-        if output.pos() + match_length > output.capacity() {
+        if match_length > output.capacity() - output.pos() {
             return Err(DecompressError::OutputTooSmall {
-                expected: output.pos() + match_length,
+                expected: output.pos().saturating_add(match_length),
                 actual: output.capacity(),
             });
         }
