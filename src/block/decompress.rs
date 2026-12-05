@@ -643,3 +643,27 @@ mod test {
         ));
     }
 }
+
+#[cfg(test)]
+mod audit_regression {
+    use super::*;
+
+    /// Regression for an out-of-bounds access in the unsafe decoder on 32-bit targets.
+    ///
+    /// A literal-length extension whose bytes sum to `2^32 - 15` makes
+    /// `literal_length = 15 + read_integer_ptr(..)` wrap to `0` when `usize` is 32-bit.
+    /// Before the fix this reached `fastcpy_unsafe::slice_copy` with `num_bytes == 0`, whose
+    /// `short_copy` then performed an unconditional 1-byte copy out of bounds (OOB read past the
+    /// input, and an OOB write past the output when it was exactly full).
+    ///
+    /// Reproduces as Undefined Behavior only under Miri on a 32-bit target
+    /// (`cargo +nightly miri test --target i686-unknown-linux-gnu --no-default-features --features frame`);
+    /// on 64-bit it returns `LiteralOutOfBounds`. It must never invoke UB.
+    #[test]
+    fn literal_length_overflow_no_oob() {
+        let mut input = vec![0xF0u8]; // token: literal-length nibble = 15
+        input.resize(1 + 16_843_008, 0xFF); // 0xFF extension run
+        input.push(0xF1); // terminating extension byte (241)
+        let _ = decompress(&input, 256);
+    }
+}
