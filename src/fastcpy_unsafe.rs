@@ -19,6 +19,13 @@
 
 #[inline]
 pub(crate) fn slice_copy(src: *const u8, dst: *mut u8, num_bytes: usize) {
+    // A zero-length copy must be a no-op: `short_copy` below dereferences `dst`/`src`
+    // unconditionally, so calling it with `num_bytes == 0` would read/write out of bounds.
+    // Mirrors the `src.is_empty()` guard in the safe `fastcpy::slice_copy`.
+    if num_bytes == 0 {
+        return;
+    }
+
     if num_bytes < 4 {
         short_copy(src, dst, num_bytes);
         return;
