@@ -774,6 +774,31 @@ mod frame {
     }
 
     #[test]
+    fn empty_block_is_not_end_of_frame() {
+        // A compressed block holding a single zero token decodes to no bytes. liblz4 goes on to
+        // the next block; `FrameDecoder` reported the end of the stream instead and never got to
+        // the content checksum.
+        let mut frame_info = lz4_flex::frame::FrameInfo::new();
+        frame_info.content_checksum = true;
+        let compressed = lz4_flex_frame_compress_with(frame_info, COMPRESSION1K).unwrap();
+        // 7 is the size of the frame header: magic number, FLG, BD and header checksum
+        let mut crafted = compressed[..7].to_vec();
+        crafted.extend_from_slice(&[1, 0, 0, 0, 0x00]);
+        crafted.extend_from_slice(&compressed[7..]);
+
+        let uncompressed = lz4_flex_frame_decompress(&crafted).unwrap();
+        assert_eq!(uncompressed, COMPRESSION1K);
+
+        // corrupt the content checksum, which is the last 4 bytes of the compressed output
+        let crafted_len = crafted.len();
+        crafted[crafted_len - 1] ^= 0xFF;
+        match lz4_flex_frame_decompress(&crafted) {
+            Err(lz4_flex::frame::Error::ContentChecksumError) => (),
+            r => panic!("{:?}", r),
+        }
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore)]
     fn legacy_frame() {
         const DECOMPRESSION10MB_LEGACY: &[u8] = include_bytes!("../benches/dickens.lz4");
