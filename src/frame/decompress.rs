@@ -232,6 +232,8 @@ impl<R: io::Read> FrameDecoder<R> {
             let mut buffer = [0u8; 4];
             if let Err(err) = self.r.read_exact(&mut buffer) {
                 if err.kind() == ErrorKind::UnexpectedEof {
+                    // Legacy frames have no EndMark, the frame ends with the input.
+                    self.current_frame_info = None;
                     return Ok(0);
                 } else {
                     return Err(err);
@@ -342,10 +344,17 @@ impl<R: io::Read> FrameDecoder<R> {
     }
 
     fn read_more(&mut self) -> io::Result<usize> {
-        if self.current_frame_info.is_none() && self.read_frame_info()? == 0 {
-            return Ok(0);
+        loop {
+            if self.current_frame_info.is_none() && self.read_frame_info()? == 0 {
+                return Ok(0);
+            }
+            let len = self.read_block()?;
+            // A block can decode to zero bytes, which is not the end of the frame. `read_block`
+            // clears `current_frame_info` once it reads the EndMark or runs out of input.
+            if len != 0 || self.current_frame_info.is_none() {
+                return Ok(len);
+            }
         }
-        self.read_block()
     }
 }
 
