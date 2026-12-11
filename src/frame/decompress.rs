@@ -366,29 +366,6 @@ impl<R: io::Read> io::Read for FrameDecoder<R> {
         }
     }
 
-    fn read_to_string(&mut self, buf: &mut String) -> io::Result<usize> {
-        let mut written = 0;
-        loop {
-            match self.fill_buf() {
-                Ok([]) => return Ok(written),
-                Ok(b) => {
-                    let s = std::str::from_utf8(b).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "stream did not contain valid UTF-8",
-                        )
-                    })?;
-                    buf.push_str(s);
-                    let len = s.len();
-                    self.consume(len);
-                    written += len;
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
         let mut written = 0;
         loop {
