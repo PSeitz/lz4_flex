@@ -663,6 +663,42 @@ mod frame {
     }
 
     #[test]
+    fn read_to_string_character_across_blocks() {
+        // The two bytes of 'é' end up in different blocks.
+        let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        enc.write_all(b"abc").unwrap();
+        enc.flush().unwrap();
+        enc.write_all(&[0xC3]).unwrap();
+        enc.flush().unwrap();
+        enc.write_all(&[0xA9]).unwrap();
+        enc.write_all(b"def").unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut text = String::new();
+        let read = lz4_flex::frame::FrameDecoder::new(&*compressed)
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "abc\u{e9}def");
+        assert_eq!(read, text.len());
+    }
+
+    #[test]
+    fn read_to_string_keeps_buf_on_invalid_utf8() {
+        let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        enc.write_all(b"abc").unwrap();
+        enc.flush().unwrap();
+        enc.write_all(&[0xFF]).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut text = String::from("kept");
+        let err = lz4_flex::frame::FrameDecoder::new(&*compressed)
+            .read_to_string(&mut text)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(text, "kept");
+    }
+
+    #[test]
     fn checksums() {
         for &input in &[COMPRESSION34K, COMPRESSION66JSON] {
             // Block checksum
