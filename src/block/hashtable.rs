@@ -86,6 +86,11 @@ impl HashTable4KU16 {
         }
     }
 }
+impl Default for HashTable4KU16 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl HashTable for HashTable4KU16 {
     #[inline]
     fn get_at(&self, hash: usize) -> usize {
@@ -141,6 +146,11 @@ impl HashTable4K {
         for i in self.dict.iter_mut() {
             *i = i.saturating_sub(offset);
         }
+    }
+}
+impl Default for HashTable4K {
+    fn default() -> Self {
+        Self::new()
     }
 }
 impl HashTable for HashTable4K {

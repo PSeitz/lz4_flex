@@ -741,6 +741,13 @@ pub fn compress_prepend_size_with_dict(input: &[u8], ext_dict: &[u8]) -> Vec<u8>
 /// let compressed_len = compress_into_with_table(input, &mut output, &mut table).unwrap();
 /// ```
 #[derive(Debug)]
+#[cfg_attr(
+    not(feature = "alloc"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "Without alloc, both tables must store their entries inline"
+    )
+)]
 pub enum CompressTable {
     /// Table using 16-bit entries, suitable for inputs where `input.len() < u16::MAX`.
     Small(HashTable4KU16),
