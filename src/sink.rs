@@ -118,7 +118,7 @@ impl Sink for SliceSink<'_> {
     #[inline]
     #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
     unsafe fn pos_mut_ptr(&mut self) -> *mut u8 {
-        unsafe { self.base_mut_ptr().add(self.pos()) as *mut u8 }
+        unsafe { self.base_mut_ptr().add(self.pos()) }
     }
 
     /// Pushes a byte to the end of the Sink.
@@ -252,7 +252,7 @@ impl Sink for PtrSink {
     #[inline]
     #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
     unsafe fn pos_mut_ptr(&mut self) -> *mut u8 {
-        unsafe { self.base_mut_ptr().add(self.pos()) as *mut u8 }
+        unsafe { self.base_mut_ptr().add(self.pos()) }
     }
 
     /// Pushes a byte to the end of the Sink.
