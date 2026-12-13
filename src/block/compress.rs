@@ -97,15 +97,10 @@ fn token_from_literal_and_match_length(lit_len: usize, duplicate_length: usize) 
     token
 }
 
-/// Counts the number of same bytes in two byte streams.
-/// `input` is the complete input
-/// `cur` is the current position in the input. it will be incremented by the number of matched
-/// bytes `source` either the same as input or an external slice
-/// `candidate` is the candidate position in `source`
-///
-/// The function ignores the last END_OFFSET bytes in input as those should be literals.
+/// Advance `cur` by the number of matching bytes and return that count.
+/// A match can end at the dictionary boundary. The last `END_OFFSET`
+/// bytes of the input must remain literals even if they match.
 #[inline]
-#[cfg(feature = "safe-encode")]
 fn count_same_bytes(input: &[u8], cur: &mut usize, source: &[u8], candidate: usize) -> usize {
     const USIZE_SIZE: usize = core::mem::size_of::<usize>();
     let cur_slice = &input[*cur..input.len() - END_OFFSET];
@@ -129,9 +124,8 @@ fn count_same_bytes(input: &[u8], cur: &mut usize, source: &[u8], candidate: usi
         }
     }
 
-    // If we're here we may have 1 to 7 bytes left to check close to the end of input
-    // or source slices. Since this is rare occurrence we mark it cold to get better
-    // ~5% better performance.
+    // The shorter slice has less than a word left. Keep this uncommon
+    // case out of the loop above.
     #[cold]
     fn count_same_bytes_tail(a: &[u8], b: &[u8], offset: usize) -> usize {
         a.iter()
@@ -144,77 +138,6 @@ fn count_same_bytes(input: &[u8], cur: &mut usize, source: &[u8], candidate: usi
 
     *cur += num;
     num
-}
-
-/// Counts the number of same bytes in two byte streams.
-/// `input` is the complete input
-/// `cur` is the current position in the input. it will be incremented by the number of matched
-/// bytes `source` either the same as input OR an external slice
-/// `candidate` is the candidate position in `source`
-///
-/// The function ignores the last END_OFFSET bytes in input as those should be literals.
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-fn count_same_bytes(input: &[u8], cur: &mut usize, source: &[u8], candidate: usize) -> usize {
-    let max_input_match = input.len().saturating_sub(*cur + END_OFFSET);
-    let max_candidate_match = source.len() - candidate;
-    // Considering both limits calc how far we may match in input.
-    let input_end = *cur + max_input_match.min(max_candidate_match);
-
-    let start = *cur;
-    let mut source_ptr = unsafe { source.as_ptr().add(candidate) };
-
-    // compare 4/8 bytes blocks depending on the arch
-    const STEP_SIZE: usize = core::mem::size_of::<usize>();
-    while *cur + STEP_SIZE <= input_end {
-        let diff = read_usize_ptr(unsafe { input.as_ptr().add(*cur) }) ^ read_usize_ptr(source_ptr);
-
-        if diff == 0 {
-            *cur += STEP_SIZE;
-            unsafe {
-                source_ptr = source_ptr.add(STEP_SIZE);
-            }
-        } else {
-            *cur += (diff.to_le().trailing_zeros() / 8) as usize;
-            return *cur - start;
-        }
-    }
-
-    // compare 4 bytes block
-    #[cfg(target_pointer_width = "64")]
-    {
-        if input_end - *cur >= 4 {
-            let diff = read_u32_ptr(unsafe { input.as_ptr().add(*cur) }) ^ read_u32_ptr(source_ptr);
-
-            if diff == 0 {
-                *cur += 4;
-                unsafe {
-                    source_ptr = source_ptr.add(4);
-                }
-            } else {
-                *cur += (diff.to_le().trailing_zeros() / 8) as usize;
-                return *cur - start;
-            }
-        }
-    }
-
-    // compare 2 bytes block
-    if input_end - *cur >= 2
-        && unsafe { read_u16_ptr(input.as_ptr().add(*cur)) == read_u16_ptr(source_ptr) }
-    {
-        *cur += 2;
-        unsafe {
-            source_ptr = source_ptr.add(2);
-        }
-    }
-
-    if *cur < input_end
-        && unsafe { input.as_ptr().add(*cur).read() } == unsafe { source_ptr.read() }
-    {
-        *cur += 1;
-    }
-
-    *cur - start
 }
 
 /// Write an integer to the output.
@@ -817,16 +740,6 @@ pub fn compress_into_with_table(
 
 #[inline]
 #[cfg(not(feature = "safe-encode"))]
-fn read_u16_ptr(input: *const u8) -> u16 {
-    let mut num: u16 = 0;
-    unsafe {
-        core::ptr::copy_nonoverlapping(input, &mut num as *mut u16 as *mut u8, 2);
-    }
-    num
-}
-
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
 fn read_u32_ptr(input: *const u8) -> u32 {
     let mut num: u32 = 0;
     unsafe {
@@ -852,6 +765,27 @@ fn read_usize_ptr(input: *const u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn match_stops_at_dictionary_or_last_literals() {
+        const START: usize = 3;
+        const CANDIDATE: usize = 5;
+        const MATCH_LEN: usize = 29;
+        let mut input = [0; START + MATCH_LEN + END_OFFSET];
+        for (i, byte) in input[START..].iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        let mut dict = [0; CANDIDATE + MATCH_LEN + END_OFFSET];
+        dict[CANDIDATE..].copy_from_slice(&input[START..]);
+
+        for available in 0..=MATCH_LEN + END_OFFSET {
+            let source = &dict[..CANDIDATE + available];
+            let mut cur = START;
+            let matched = count_same_bytes(&input, &mut cur, source, CANDIDATE);
+            assert_eq!(matched, available.min(MATCH_LEN));
+            assert_eq!(cur, START + matched);
+        }
+    }
 
     #[test]
     fn test_count_same_bytes() {
