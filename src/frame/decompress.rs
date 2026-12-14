@@ -142,18 +142,7 @@ impl<R: io::Read> FrameDecoder<R> {
         }
 
         let max_block_size = frame_info.block_size.get_size();
-        let dst_size = if frame_info.block_mode == BlockMode::Linked {
-            // In linked mode we consume the output (bumping dst_start) but leave the
-            // beginning of dst to be used as a prefix in subsequent blocks.
-            // That is at least until we have at least `max_block_size + WINDOW_SIZE`
-            // bytes in dst, then we setup an ext_dict with the last WINDOW_SIZE bytes
-            // and the output goes to the beginning of dst again.
-            // Since we always want to be able to write a full block (up to max_block_size)
-            // we need a buffer with at least `max_block_size * 2 + WINDOW_SIZE` bytes.
-            max_block_size * 2 + WINDOW_SIZE
-        } else {
-            max_block_size
-        };
+        let dst_size = dst_size(&frame_info);
         self.src.clear();
         self.dst.clear();
         self.src.reserve_exact(max_block_size);
@@ -192,14 +181,18 @@ impl<R: io::Read> FrameDecoder<R> {
 
         // Adjust dst buffer offsets to decompress the next block
         let max_block_size = frame_info.block_size.get_size();
+        // dst is reused by every frame in the stream and is never shrunk, so its capacity is
+        // the one the largest frame so far asked for. This frame's offsets must follow from
+        // the room this frame asked for, not from that capacity.
+        let dst_size = dst_size(frame_info);
+        debug_assert!(self.dst.capacity() >= dst_size);
         if frame_info.block_mode == BlockMode::Linked {
             // In linked mode we consume the output (bumping dst_start) but leave the
             // beginning of dst to be used as a prefix in subsequent blocks.
             // That is at least until we have at least `max_block_size + WINDOW_SIZE`
             // bytes in dst, then we setup an ext_dict with the last WINDOW_SIZE bytes
             // and the output goes to the beginning of dst again.
-            debug_assert_eq!(self.dst.capacity(), max_block_size * 2 + WINDOW_SIZE);
-            if self.dst_start + max_block_size > self.dst.capacity() {
+            if self.dst_start + max_block_size > dst_size {
                 // Output might not fit in the buffer.
                 // The ext_dict will become the last WINDOW_SIZE bytes
                 debug_assert!(self.dst_start >= max_block_size + WINDOW_SIZE);
@@ -222,7 +215,6 @@ impl<R: io::Read> FrameDecoder<R> {
             }
         } else {
             debug_assert_eq!(self.ext_dict_len, 0);
-            debug_assert_eq!(self.dst.capacity(), max_block_size);
             self.dst_start = 0;
             self.dst_end = 0;
         }
@@ -292,7 +284,7 @@ impl<R: io::Read> FrameDecoder<R> {
                     )
                 } else {
                     // Independent blocks OR linked blocks with only prefix data
-                    debug_assert!(self.dst.capacity() - self.dst_start >= max_block_size);
+                    debug_assert!(dst_size - self.dst_start >= max_block_size);
                     crate::block::decompress::decompress_internal::<false, _>(
                         &self.src[..len],
                         &mut vec_sink_for_decompression(
@@ -435,6 +427,24 @@ impl<R: fmt::Debug + io::Read> fmt::Debug for FrameDecoder<R> {
             .field("ext_dict_len", &self.ext_dict_len)
             .field("current_frame_info", &self.current_frame_info)
             .finish()
+    }
+}
+
+/// The size of the dst buffer a frame needs.
+///
+/// In linked mode we consume the output (bumping dst_start) but leave the beginning of dst to be
+/// used as a prefix in subsequent blocks. That is at least until we have at least
+/// `max_block_size + WINDOW_SIZE` bytes in dst, then we setup an ext_dict with the last
+/// WINDOW_SIZE bytes and the output goes to the beginning of dst again. Since we always want to be
+/// able to write a full block (up to max_block_size) we need a buffer with at least
+/// `max_block_size * 2 + WINDOW_SIZE` bytes.
+#[inline]
+fn dst_size(frame_info: &FrameInfo) -> usize {
+    let max_block_size = frame_info.block_size.get_size();
+    if frame_info.block_mode == BlockMode::Linked {
+        max_block_size * 2 + WINDOW_SIZE
+    } else {
+        max_block_size
     }
 }
 

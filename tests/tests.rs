@@ -647,6 +647,51 @@ mod frame {
     }
 
     #[test]
+    fn concatenated_frames_with_different_frame_info() {
+        // The decoder keeps its buffers between the frames of a stream and never shrinks them,
+        // so a frame that needs less room than an earlier one must still be decoded with the
+        // geometry of its own frame descriptor.
+        fn frame(block_mode: BlockMode, block_size: BlockSize, data: &[u8]) -> Vec<u8> {
+            let mut frame_info = lz4_flex::frame::FrameInfo::new();
+            frame_info.block_mode = block_mode;
+            frame_info.block_size = block_size;
+            lz4_flex_frame_compress_with(frame_info, data).unwrap()
+        }
+
+        for (first_mode, first_size, second_mode, second_size) in [
+            (
+                BlockMode::Linked,
+                BlockSize::Max64KB,
+                BlockMode::Independent,
+                BlockSize::Max64KB,
+            ),
+            (
+                BlockMode::Linked,
+                BlockSize::Max256KB,
+                BlockMode::Linked,
+                BlockSize::Max64KB,
+            ),
+            (
+                BlockMode::Independent,
+                BlockSize::Max256KB,
+                BlockMode::Independent,
+                BlockSize::Max64KB,
+            ),
+        ] {
+            let mut compressed = frame(first_mode, first_size, COMPRESSION1K);
+            compressed.extend_from_slice(&frame(second_mode, second_size, COMPRESSION34K));
+
+            let mut dec = lz4_flex::frame::FrameDecoder::new(&*compressed);
+            let mut uncompressed = Vec::new();
+            dec.read_to_end(&mut uncompressed).unwrap();
+            assert_eq!(&*uncompressed, COMPRESSION1K);
+            uncompressed.clear();
+            dec.read_to_end(&mut uncompressed).unwrap();
+            assert_eq!(&*uncompressed, COMPRESSION34K);
+        }
+    }
+
+    #[test]
     fn try_finish_empty_twice() {
         let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
         enc.write_all(b"").unwrap();
