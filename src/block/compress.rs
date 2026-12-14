@@ -110,47 +110,46 @@ pub(crate) fn count_same_bytes(
     candidate: usize,
     match_limit: usize,
 ) -> usize {
-    const CMP_SIZE: usize = core::mem::size_of::<usize>();
-    // Same bound as pre-match_limit API: `input.len() - END_OFFSET` when `match_limit` is that value.
-    let max_input = match_limit.saturating_sub(*cur);
-    let max_source = source.len().saturating_sub(candidate);
-    let max_len = max_input.min(max_source);
-
-    let cur_slice = &input[*cur..*cur + max_len];
-    let cand_slice = &source[candidate..candidate + max_len];
+    const USIZE_SIZE: usize = core::mem::size_of::<usize>();
+    let cur_slice = &input[*cur..match_limit];
+    let cand_slice = &source[candidate..];
 
     let mut num = 0;
     for (block1, block2) in cur_slice
-        .chunks_exact(CMP_SIZE)
-        .zip(cand_slice.chunks_exact(CMP_SIZE))
+        .chunks_exact(USIZE_SIZE)
+        .zip(cand_slice.chunks_exact(USIZE_SIZE))
     {
-        let v1 = usize::from_ne_bytes(block1.try_into().unwrap());
-        let v2 = usize::from_ne_bytes(block2.try_into().unwrap());
-        if v1 == v2 {
-            num += CMP_SIZE;
+        let input_block = usize::from_ne_bytes(block1.try_into().unwrap());
+        let match_block = usize::from_ne_bytes(block2.try_into().unwrap());
+
+        if input_block == match_block {
+            num += USIZE_SIZE;
         } else {
-            num += ((v1 ^ v2).to_le().trailing_zeros() / 8) as usize;
+            let diff = input_block ^ match_block;
+            num += (diff.to_le().trailing_zeros() / 8) as usize;
             *cur += num;
             return num;
         }
     }
 
-    // Cold tail: byte-by-byte for the remaining 0..7 bytes
+    // If we're here we may have 1 to 7 bytes left to check close to the end of input
+    // or source slices. Since this is rare occurrence we mark it cold to get better
+    // ~5% better performance.
     #[cold]
-    fn count_tail(a: &[u8], b: &[u8], offset: usize) -> usize {
+    fn count_same_bytes_tail(a: &[u8], b: &[u8], offset: usize) -> usize {
         a.iter()
             .zip(b)
             .skip(offset)
             .take_while(|(a, b)| a == b)
             .count()
     }
-    num += count_tail(cur_slice, cand_slice, num);
+    num += count_same_bytes_tail(cur_slice, cand_slice, num);
 
     *cur += num;
     num
 }
 
-/// Counts the number of same bytes in two byte streams (unsafe pointer reads on the hot path).
+/// Counts the number of same bytes in two byte streams.
 /// `input` is the complete input
 /// `cur` is the current position in the input. it will be incremented by the number of matched
 /// bytes `source` either the same as input OR an external slice
@@ -165,22 +164,23 @@ pub(crate) fn count_same_bytes(
     candidate: usize,
     match_limit: usize,
 ) -> usize {
-    // `match_limit` replaces the historical `input.len() - END_OFFSET` end bound (see call sites).
-    let max_input_match = match_limit.saturating_sub(*cur);
+    let max_input_match = match_limit - *cur;
     let max_candidate_match = source.len() - candidate;
+    // Considering both limits calc how far we may match in input.
     let input_end = *cur + max_input_match.min(max_candidate_match);
 
     let start = *cur;
     let mut source_ptr = unsafe { source.as_ptr().add(candidate) };
 
-    const CMP_SIZE: usize = core::mem::size_of::<usize>();
-    while *cur + CMP_SIZE <= input_end {
+    // compare 4/8 bytes blocks depending on the arch
+    const STEP_SIZE: usize = core::mem::size_of::<usize>();
+    while *cur + STEP_SIZE <= input_end {
         let diff = read_usize_ptr(unsafe { input.as_ptr().add(*cur) }) ^ read_usize_ptr(source_ptr);
 
         if diff == 0 {
-            *cur += CMP_SIZE;
+            *cur += STEP_SIZE;
             unsafe {
-                source_ptr = source_ptr.add(CMP_SIZE);
+                source_ptr = source_ptr.add(STEP_SIZE);
             }
         } else {
             *cur += (diff.to_le().trailing_zeros() / 8) as usize;
@@ -188,6 +188,7 @@ pub(crate) fn count_same_bytes(
         }
     }
 
+    // compare 4 bytes block
     #[cfg(target_pointer_width = "64")]
     {
         if input_end - *cur >= 4 {
@@ -204,6 +205,8 @@ pub(crate) fn count_same_bytes(
             }
         }
     }
+
+    // compare 2 bytes block
 
     if input_end - *cur >= 2
         && unsafe { read_u16_ptr(input.as_ptr().add(*cur)) == read_u16_ptr(source_ptr) }
@@ -475,7 +478,9 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool, S: Sink>(
         dict.put_at(hash, cur - 2 + input_stream_offset);
 
         encode_sequence(
-            &input[literal_start..literal_start + lit_len],
+            input,
+            literal_start,
+            lit_len,
             output,
             offset,
             duplicate_length,
@@ -487,18 +492,20 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool, S: Sink>(
 
 #[inline(always)]
 pub(crate) fn encode_sequence<S: Sink>(
-    literal: &[u8],
+    input: &[u8],
+    literal_start: usize,
+    lit_len: usize,
     output: &mut S,
     offset: u16,
     match_len: usize,
 ) {
-    let token = token_from_literal_and_match_length(literal.len(), match_len);
+    let token = token_from_literal_and_match_length(lit_len, match_len);
     // Push the token to the output stream.
     push_byte(output, token);
     // If we were unable to fit the literals length into the token, write the extensional
     // part.
-    if literal.len() >= 0xF {
-        write_integer(output, literal.len() - 0xF);
+    if lit_len >= 0xF {
+        write_integer(output, lit_len - 0xF);
     }
 
     // Now, write the actual literals.
@@ -506,7 +513,7 @@ pub(crate) fn encode_sequence<S: Sink>(
     // The unsafe version copies blocks of 8bytes, and therefore may copy up to 7bytes more than
     // needed. This is safe, because the last 12 bytes (MF_LIMIT) are handled in
     // handle_last_literals.
-    copy_literals_wild(output, literal, 0, literal.len());
+    copy_literals_wild(output, input, literal_start, lit_len);
     // write the offset in little endian.
     push_u16(output, offset);
 
@@ -556,6 +563,7 @@ fn copy_literals_wild(output: &mut impl Sink, input: &[u8], input_start: usize, 
 #[inline]
 #[cfg(not(feature = "safe-encode"))]
 fn copy_literals_wild(output: &mut impl Sink, input: &[u8], input_start: usize, len: usize) {
+    debug_assert!(input_start + len / 8 * 8 + ((len % 8) != 0) as usize * 8 <= input.len());
     debug_assert!(output.pos() + len / 8 * 8 + ((len % 8) != 0) as usize * 8 <= output.capacity());
     unsafe {
         // Note: This used to be a wild copy loop of 8 bytes, but the compiler consistently

@@ -7,7 +7,11 @@ use crate::sink::Sink;
 use alloc::boxed::Box;
 use alloc::vec;
 
-use super::{HASHTABLE_SIZE_HC, MATCH_LENGTH_MASK, MAX_DISTANCE_HC, OPTIMAL_MATCH_LENGTH};
+use super::MAX_DISTANCE_HC;
+
+const HASHTABLE_SIZE_HC: usize = 1 << 15;
+const OPTIMAL_MATCH_LENGTH: usize = 32;
+const MATCH_LENGTH_MASK: usize = 31;
 
 /// Hash table with chain for LZ4 high compression.
 ///
@@ -37,7 +41,7 @@ pub(super) struct HashTableHCU32 {
 
 /// A single LZ4 back-reference match.
 ///
-/// Uses `u32` fields (12 bytes total vs 24 with `usize` on 64-bit) to reduce
+/// Uses `u32`/`u16` fields (12 bytes total vs 24 with `usize` on 64-bit) to reduce
 /// stack pressure in the HC inner loop, which juggles up to 4 `Match` structs.
 #[derive(Debug, Clone, Copy)]
 struct Match {
@@ -45,9 +49,8 @@ struct Match {
     start_position: u32,
     /// Length of the match in bytes (including the mandatory 4-byte minimum).
     match_length: u32,
-    /// Byte position of the earlier occurrence being matched against.
-    /// The encoded offset/distance is `start_position - candidate`.
-    candidate: u32,
+    /// Distance back to the earlier occurrence being matched against.
+    offset: u16,
 }
 
 impl Match {
@@ -56,25 +59,21 @@ impl Match {
         self.start_position as usize + self.match_length as usize
     }
 
-    /// Remove `bytes_to_skip` bytes from the beginning of the match, advancing both
-    /// start and reference positions forward while shrinking the match length.
+    /// Remove `bytes_to_skip` bytes from the beginning of the match, advancing the
+    /// start position forward while shrinking the match length.
     /// Used to resolve overlaps between consecutive matches.
     fn trim_front(&mut self, bytes_to_skip: usize) {
         self.start_position += bytes_to_skip as u32;
-        self.candidate += bytes_to_skip as u32;
         self.match_length = self.match_length.saturating_sub(bytes_to_skip as u32);
-    }
-
-    #[inline]
-    fn offset(&self) -> u16 {
-        self.start_position.wrapping_sub(self.candidate) as u16
     }
 
     fn encode_to<S: Sink>(&self, input: &[u8], literal_start: usize, output: &mut S) {
         encode_sequence(
-            &input[literal_start..self.start_position as usize],
+            input,
+            literal_start,
+            self.start_position as usize - literal_start,
             output,
-            self.offset(),
+            self.offset,
             self.match_length as usize - MINMATCH,
         )
     }
@@ -88,11 +87,10 @@ impl Match {
 /// Equivalent to C's LZ4HC_countPattern.
 #[inline]
 fn count_pattern(input: &[u8], pos: usize, limit: usize, pattern: u32) -> usize {
-    let limit = limit.min(input.len());
     let mut cur = pos;
 
     // Extend 32-bit pattern to usize for batch comparison
-    let pattern: usize = if core::mem::size_of::<usize>() == 8 {
+    let pattern_word: usize = if core::mem::size_of::<usize>() == 8 {
         (pattern as usize) | ((pattern as usize) << 32)
     } else {
         pattern as usize
@@ -101,7 +99,7 @@ fn count_pattern(input: &[u8], pos: usize, limit: usize, pattern: u32) -> usize 
     const STEP: usize = core::mem::size_of::<usize>();
     while cur + STEP <= limit {
         let batch = crate::block::compress::get_batch_arch(input, cur);
-        let diff = batch ^ pattern;
+        let diff = batch ^ pattern_word;
         if diff != 0 {
             cur += (diff.trailing_zeros() / 8) as usize;
             return cur - pos;
@@ -109,8 +107,7 @@ fn count_pattern(input: &[u8], pos: usize, limit: usize, pattern: u32) -> usize 
         cur += STEP;
     }
 
-    // Byte-by-byte tail
-    let byte_val = (pattern & 0xFF) as u8; // single repeated byte
+    let byte_val = pattern as u8;
     while cur < limit && input[cur] == byte_val {
         cur += 1;
     }
@@ -132,15 +129,9 @@ fn reverse_count_pattern(input: &[u8], pos: usize, low_limit: usize, pattern: u3
         cur -= 4;
     }
 
-    // Byte-by-byte tail using native endian byte order (matches get_batch)
-    let pattern_bytes = pattern.to_ne_bytes();
-    let mut byte_idx: usize = 3;
-    while cur > low_limit {
-        if input[cur - 1] != pattern_bytes[byte_idx] {
-            break;
-        }
+    let byte_val = pattern as u8;
+    while cur > low_limit && input[cur - 1] == byte_val {
         cur -= 1;
-        byte_idx = if byte_idx == 0 { 3 } else { byte_idx - 1 };
     }
 
     pos - cur
@@ -157,7 +148,7 @@ fn read_u32_from_two_slices(primary: &[u8], pos: usize, secondary: &[u8]) -> u32
         let mut buf = [0u8; 4];
         buf[..remaining].copy_from_slice(&primary[pos..]);
         buf[remaining..].copy_from_slice(&secondary[..4 - remaining]);
-        u32::from_le_bytes(buf)
+        u32::from_ne_bytes(buf)
     }
 }
 
@@ -193,16 +184,9 @@ fn try_ext_dict_match(
     ext_dict: &[u8],
     candidate: usize,
 ) -> usize {
-    let min_match_ok = if candidate + 4 <= ext_dict.len() {
-        crate::block::compress::get_batch(ext_dict, candidate)
-            == crate::block::compress::get_batch(input, cur)
-    } else if candidate < ext_dict.len() {
-        read_u32_from_two_slices(ext_dict, candidate, input)
-            == crate::block::compress::get_batch(input, cur)
-    } else {
-        false
-    };
-    if !min_match_ok {
+    if read_u32_from_two_slices(ext_dict, candidate, input)
+        != crate::block::compress::get_batch(input, cur)
+    {
         return 0;
     }
     MINMATCH
@@ -242,15 +226,9 @@ fn count_forward_ext_dict(
     }
 }
 
-/// Hash function for high compression
-#[inline]
-fn hash_hc(batch: u32) -> u32 {
-    batch.wrapping_mul(2654435761u32) >> 17
-}
-
 #[inline]
 fn get_hash_at(input: &[u8], pos: usize) -> usize {
-    hash_hc(crate::block::compress::get_batch(input, pos)) as usize
+    (crate::block::compress::get_batch(input, pos).wrapping_mul(2654435761u32) >> 17) as usize
 }
 
 #[inline]
@@ -258,84 +236,48 @@ fn chain_table_size(input_len: usize) -> usize {
     input_len.clamp(256, MAX_DISTANCE_HC).next_power_of_two()
 }
 
-#[inline(always)]
-fn candidate_position_for_distance(start_position: usize, distance: usize) -> u32 {
-    (start_position as u32).wrapping_sub(distance as u32)
-}
-
 /// Count matching bytes forward. Delegates to the shared `count_same_bytes`
 /// with `input` as both slices (HC always matches within the same buffer).
 #[inline]
 fn count_common_bytes(input: &[u8], pos1: usize, pos2: usize, limit: usize) -> usize {
     let mut cur = pos2;
-    count_same_bytes(input, &mut cur, input, pos1, input.len().min(limit))
+    count_same_bytes(input, &mut cur, input, pos1, limit)
 }
 
-/// Find the number of common bytes backward from two positions
+/// Count matching bytes backward from `pos1` (bounded by 0) and `pos2` (bounded by `start_limit`).
 #[inline]
 fn count_common_bytes_backward(
     input: &[u8],
-    mut pos1: usize,
-    mut pos2: usize,
-    limit1: usize,
-    limit2: usize,
+    pos1: usize,
+    pos2: usize,
+    start_limit: usize,
 ) -> usize {
+    let max_back = pos1.min(pos2 - start_limit);
     let mut len = 0;
-    let max_back = (pos1 - limit1).min(pos2 - limit2);
 
-    if max_back == 0 {
-        return 0;
-    }
-
-    // Process usize (8 bytes on 64-bit) at a time, backwards
     const STEP_SIZE: usize = core::mem::size_of::<usize>();
     while len + STEP_SIZE <= max_back {
         let v1 = crate::block::compress::get_batch_arch(input, pos1 - len - STEP_SIZE);
         let v2 = crate::block::compress::get_batch_arch(input, pos2 - len - STEP_SIZE);
         let diff = v1 ^ v2;
-
-        if diff == 0 {
-            len += STEP_SIZE;
-        } else {
-            // Find first differing byte from the end (using leading zeros for backward)
+        if diff != 0 {
             return len + (diff.to_be().trailing_zeros() / 8) as usize;
         }
+        len += STEP_SIZE;
     }
 
-    // Update positions to account for bytes already compared in batch loop
-    pos1 -= len;
-    pos2 -= len;
-
-    // Process remaining 4 bytes if on 64-bit
     #[cfg(target_pointer_width = "64")]
     if len + 4 <= max_back {
-        let v1 = crate::block::compress::get_batch(input, pos1 - 4);
-        let v2 = crate::block::compress::get_batch(input, pos2 - 4);
+        let v1 = crate::block::compress::get_batch(input, pos1 - len - 4);
+        let v2 = crate::block::compress::get_batch(input, pos2 - len - 4);
         let diff = v1 ^ v2;
-        if diff == 0 {
-            len += 4;
-            pos1 -= 4;
-            pos2 -= 4;
-        } else {
+        if diff != 0 {
             return len + (diff.to_be().trailing_zeros() / 8) as usize;
         }
+        len += 4;
     }
 
-    // Process remaining 2 bytes
-    if len + 2 <= max_back {
-        if input[pos1 - 2] == input[pos2 - 2] && input[pos1 - 1] == input[pos2 - 1] {
-            len += 2;
-            pos1 -= 2;
-            pos2 -= 2;
-        } else if input[pos1 - 1] == input[pos2 - 1] {
-            return len + 1;
-        } else {
-            return len;
-        }
-    }
-
-    // Process last byte
-    if len < max_back && input[pos1 - 1] == input[pos2 - 1] {
+    while len < max_back && input[pos1 - len - 1] == input[pos2 - len - 1] {
         len += 1;
     }
 
@@ -438,16 +380,8 @@ impl HashTableHCU32 {
     }
 
     /// Prepare the table for a new linked block without clearing existing entries.
-    /// Ensures the chain table is `MAX_DISTANCE_HC` so cross-block chain links work,
-    /// and advances `next_to_update` past the positions now in `ext_dict`.
-    #[cfg(feature = "frame")]
     pub(super) fn prepare_linked_block(&mut self, max_attempts: usize, block_start: usize) {
-        if self.chain_table.len() < MAX_DISTANCE_HC {
-            let mut new_chain = vec![0u16; MAX_DISTANCE_HC].into_boxed_slice();
-            let old_len = self.chain_table.len();
-            new_chain[..old_len].copy_from_slice(&self.chain_table);
-            self.chain_table = new_chain;
-        }
+        debug_assert_eq!(self.chain_table.len(), MAX_DISTANCE_HC);
         self.next_to_update = block_start;
         self.max_attempts = max_attempts;
     }
@@ -475,58 +409,23 @@ impl HashTableHCU32 {
         candidate < cur_absolute && cur_absolute - candidate <= self.chain_mask()
     }
 
-    /// Advance to next candidate in chain, returning None if exhausted
-    #[inline]
-    fn advance(&self, candidate: usize, cur_absolute: usize) -> Option<usize> {
-        let next = self.next(candidate);
-        if next == candidate || !self.in_range(next, cur_absolute) {
-            None
-        } else {
-            Some(next)
-        }
-    }
-
-    /// Get the next position in the chain for a given offset
-    #[inline]
-    fn next(&self, pos: usize) -> usize {
-        let chain_index = pos & self.chain_mask();
-        pos - (self.chain_table[chain_index] as usize)
-    }
-
     /// Get the raw chain delta at a position (equivalent to C's DELTANEXTU16)
     #[inline]
     fn chain_delta(&self, pos: usize) -> u16 {
-        let chain_index = pos & self.chain_mask();
-        self.chain_table[chain_index]
-    }
-
-    #[inline]
-    fn add_hash(&mut self, hash: usize, pos: usize) {
-        let chain_index = pos & self.chain_mask();
-        let delta = pos - self.dictionary[hash] as usize;
-        let delta = if delta > self.chain_mask() {
-            self.chain_mask()
-        } else {
-            delta
-        };
-        self.chain_table[chain_index] = delta as u16;
-        self.dictionary[hash] = pos as u32;
-    }
-
-    /// Get dictionary slot at hash index (most recent absolute position).
-    #[inline]
-    fn get_dictionary_at(&self, hash: usize) -> usize {
-        self.dictionary[hash] as usize
+        self.chain_table[pos & self.chain_mask()]
     }
 
     /// Insert hashes for all positions up to the given local offset.
     /// Positions stored in the hash table are absolute (`local_pos + stream_offset`).
     #[inline]
-    fn insert(&mut self, cur: u32, input: &[u8], stream_offset: usize) {
-        let cur_absolute = cur as usize + stream_offset;
+    fn insert(&mut self, cur: usize, input: &[u8], stream_offset: usize) {
+        let cur_absolute = cur + stream_offset;
+        let chain_mask = self.chain_mask();
         for absolute_position in self.next_to_update..cur_absolute {
-            let local_pos = absolute_position - stream_offset;
-            self.add_hash(get_hash_at(input, local_pos), absolute_position);
+            let hash = get_hash_at(input, absolute_position - stream_offset);
+            let delta = (absolute_position - self.dictionary[hash] as usize).min(chain_mask);
+            self.chain_table[absolute_position & chain_mask] = delta as u16;
+            self.dictionary[hash] = absolute_position as u32;
         }
         self.next_to_update = cur_absolute;
     }
@@ -552,10 +451,8 @@ impl HashTableHCU32 {
             return PatternChainAction::NoAction;
         }
 
-        let match_candidate = candidate.wrapping_sub(1);
-
+        let pattern = crate::block::compress::get_batch(input, cur);
         if *repeat == 0 {
-            let pattern = crate::block::compress::get_batch(input, cur);
             if (pattern & 0xFFFF) == (pattern >> 16) && (pattern & 0xFF) == (pattern >> 24) {
                 *repeat = 1;
                 *source_pattern_length = count_pattern(input, cur + 4, match_limit, pattern) + 4;
@@ -564,22 +461,17 @@ impl HashTableHCU32 {
             }
         }
 
-        if *repeat != 1 {
+        if *repeat != 1 || candidate <= stream_offset {
             return PatternChainAction::NoAction;
         }
 
-        if match_candidate >= cur_absolute
-            || cur_absolute - match_candidate > self.chain_mask()
-            || match_candidate < stream_offset
-        {
+        let match_candidate = candidate - 1;
+        if !self.in_range(match_candidate, cur_absolute) {
             return PatternChainAction::NoAction;
         }
 
         let match_candidate_relative = match_candidate - stream_offset;
-        let pattern = crate::block::compress::get_batch(input, cur);
-        if match_candidate_relative + 4 > input.len()
-            || crate::block::compress::get_batch(input, match_candidate_relative) != pattern
-        {
+        if crate::block::compress::get_batch(input, match_candidate_relative) != pattern {
             return PatternChainAction::NoAction;
         }
 
@@ -590,16 +482,13 @@ impl HashTableHCU32 {
 
         if segment_length >= *source_pattern_length && forward_pattern_len <= *source_pattern_length
         {
-            let new_candidate_relative =
-                match_candidate_relative + forward_pattern_len - *source_pattern_length;
-            let new_ref_abs = new_candidate_relative + stream_offset;
-            if cur_absolute > new_ref_abs && cur_absolute - new_ref_abs <= self.chain_mask() {
+            let new_ref_abs = match_candidate + forward_pattern_len - *source_pattern_length;
+            if self.in_range(new_ref_abs, cur_absolute) {
                 return PatternChainAction::RetryCandidate(new_ref_abs);
             }
         } else {
-            let new_candidate_relative = match_candidate_relative - back_length;
-            let new_ref_abs = new_candidate_relative + stream_offset;
-            if cur_absolute > new_ref_abs && cur_absolute - new_ref_abs <= self.chain_mask() {
+            let new_ref_abs = match_candidate - back_length;
+            if self.in_range(new_ref_abs, cur_absolute) {
                 let max_match_length = segment_length.min(*source_pattern_length);
                 if max_match_length > *best_len {
                     *best_len = max_match_length;
@@ -639,7 +528,7 @@ pub(super) fn find_longer_hash_chain_match(
     ext_dict: &[u8],
     stream_offset: usize,
 ) -> (u32, u16) {
-    hash_table.insert(cur as u32, input, stream_offset);
+    hash_table.insert(cur, input, stream_offset);
 
     let cur_absolute = cur + stream_offset;
 
@@ -650,7 +539,7 @@ pub(super) fn find_longer_hash_chain_match(
     let mut repeat = 0u8;
     let mut source_pattern_length = 0usize;
 
-    let mut candidate = hash_table.get_dictionary_at(get_hash_at(input, cur));
+    let mut candidate = hash_table.dictionary[get_hash_at(input, cur)] as usize;
 
     for _ in 0..hash_table.max_attempts {
         if !hash_table.in_range(candidate, cur_absolute) {
@@ -675,19 +564,18 @@ pub(super) fn find_longer_hash_chain_match(
                     && match_length >= MINMATCH
                     && candidate + best_match_length <= cur_absolute
                 {
-                    const K_TRIGGER: i32 = 4;
+                    const K_TRIGGER: usize = 4;
                     let mut distance_to_next = 1u16;
-                    let end = (best_match_length - MINMATCH + 1) as i32;
-                    let mut acceleration = 1 << K_TRIGGER;
-                    let mut pos = 0i32;
+                    let end = best_match_length - MINMATCH + 1;
+                    let mut acceleration = 1usize << K_TRIGGER;
+                    let mut pos = 0usize;
                     while pos < end {
-                        let candidate_dist =
-                            hash_table.chain_delta(candidate.wrapping_add(pos as usize));
+                        let candidate_dist = hash_table.chain_delta(candidate + pos);
                         let step = acceleration >> K_TRIGGER;
                         acceleration += 1;
                         if candidate_dist > distance_to_next {
                             distance_to_next = candidate_dist;
-                            chain_pos = pos as usize;
+                            chain_pos = pos;
                             acceleration = 1 << K_TRIGGER;
                         }
                         pos += step;
@@ -747,36 +635,6 @@ pub(super) fn find_longer_hash_chain_match(
     }
 }
 
-/// Insert `cur` into the hash/chain tables, then search the chain for the
-/// longest match starting at `cur`.
-///
-/// `input` is the full input buffer (prefix + block).
-/// `cur` is the position in `input` to search at.
-/// `match_limit` is the exclusive end position — matches must not extend past this.
-/// `ext_dict` is the external dictionary for linked-block mode (empty if unused).
-/// `stream_offset` is the logical position of `input[0]` in the stream.
-///
-/// Returns the best match found, or `None` if no match of at least `MINMATCH` bytes exists.
-fn find_best_hash_chain_match(
-    hash_table: &mut HashTableHCU32,
-    input: &[u8],
-    cur: usize,
-    match_limit: usize,
-    ext_dict: &[u8],
-    stream_offset: usize,
-) -> Option<Match> {
-    find_wider_hash_chain_match(
-        hash_table,
-        input,
-        cur,
-        cur,
-        match_limit,
-        0,
-        ext_dict,
-        stream_offset,
-    )
-}
-
 /// Insert `cur` into the hash/chain tables, then search the chain for a match
 /// longer than `min_match_length`, extending both forward and backward.
 ///
@@ -789,6 +647,8 @@ fn find_best_hash_chain_match(
 /// `stream_offset` is the logical position of `input[0]` in the stream.
 ///
 /// Returns the best wider match found, or `None` if no match beats `min_match_length`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn find_wider_hash_chain_match(
     hash_table: &mut HashTableHCU32,
     input: &[u8],
@@ -802,15 +662,15 @@ fn find_wider_hash_chain_match(
     let mut best_match = Match {
         start_position: cur as u32,
         match_length: min_match_length as u32,
-        candidate: 0,
+        offset: 0,
     };
 
     let cur_absolute = cur + stream_offset;
     let look_back_length = cur - start_limit;
 
-    hash_table.insert(cur as u32, input, stream_offset);
+    hash_table.insert(cur, input, stream_offset);
 
-    let mut candidate = hash_table.get_dictionary_at(get_hash_at(input, cur));
+    let mut candidate = hash_table.dictionary[get_hash_at(input, cur)] as usize;
 
     for _ in 0..hash_table.max_attempts {
         if !hash_table.in_range(candidate, cur_absolute) {
@@ -838,14 +698,12 @@ fn find_wider_hash_chain_match(
                             match_limit,
                         );
                     let backward_length =
-                        count_common_bytes_backward(input, candidate_relative, cur, 0, start_limit);
+                        count_common_bytes_backward(input, candidate_relative, cur, start_limit);
                     let match_length = backward_length + forward_length;
 
                     if match_length as u32 > best_match.match_length {
                         best_match.match_length = match_length as u32;
-                        let distance = cur_absolute - candidate;
-                        best_match.candidate =
-                            candidate_position_for_distance(cur - backward_length, distance);
+                        best_match.offset = (cur_absolute - candidate) as u16;
                         best_match.start_position = (cur - backward_length) as u32;
                     }
                 }
@@ -855,18 +713,18 @@ fn find_wider_hash_chain_match(
                     try_ext_dict_match(input, cur, match_limit, ext_dict, candidate_relative);
                 if match_length as u32 > best_match.match_length {
                     best_match.match_length = match_length as u32;
-                    let distance = cur_absolute - candidate;
-                    best_match.candidate = candidate_position_for_distance(cur, distance);
+                    best_match.offset = (cur_absolute - candidate) as u16;
                     best_match.start_position = cur as u32;
                 }
             }
             CandidateSource::Unavailable => {}
         }
 
-        let Some(next_candidate) = hash_table.advance(candidate, cur_absolute) else {
+        let delta = hash_table.chain_delta(candidate) as usize;
+        if delta == 0 || delta > candidate {
             break;
-        };
-        candidate = next_candidate;
+        }
+        candidate -= delta;
     }
 
     if best_match.match_length as usize == min_match_length {
@@ -918,44 +776,6 @@ fn find_wider_match_before_end(
 }
 
 #[inline(always)]
-fn find_following_wider_match(
-    hash_table: &mut HashTableHCU32,
-    input: &[u8],
-    current_match: &Match,
-    end_pos_check: usize,
-    match_limit: usize,
-    ext_dict: &[u8],
-    stream_offset: usize,
-) -> Option<Match> {
-    find_wider_match_before_end(
-        hash_table,
-        input,
-        current_match,
-        2,
-        end_pos_check,
-        match_limit,
-        ext_dict,
-        stream_offset,
-    )
-}
-
-#[inline]
-fn followup_match_overlaps_previous_match(
-    previous_match: &Match,
-    current_match: &Match,
-    next_match: &Match,
-) -> bool {
-    previous_match.start_position < current_match.start_position
-        && (next_match.start_position as usize)
-            < current_match.start_position as usize + previous_match.match_length as usize
-}
-
-#[inline]
-fn next_match_starts_too_close(current_match: &Match, next_match: &Match) -> bool {
-    (next_match.start_position - current_match.start_position) < 3
-}
-
-#[inline(always)]
 fn trim_next_match_for_current_overlap(current_match: &Match, next_match: &mut Match) {
     let start_delta = next_match.start_position - current_match.start_position;
     if start_delta >= OPTIMAL_MATCH_LENGTH as u32 {
@@ -963,16 +783,12 @@ fn trim_next_match_for_current_overlap(current_match: &Match, next_match: &mut M
     }
 
     let mut capped_length = (current_match.match_length as usize).min(OPTIMAL_MATCH_LENGTH);
-    if current_match.start_position as usize + capped_length
-        > next_match.end().saturating_sub(MINMATCH)
-    {
-        capped_length =
-            start_delta as usize + (next_match.match_length as usize).saturating_sub(MINMATCH);
+    if current_match.start_position as usize + capped_length > next_match.end() - MINMATCH {
+        capped_length = start_delta as usize + next_match.match_length as usize - MINMATCH;
     }
 
-    let overlap = capped_length.saturating_sub(start_delta as usize);
-    if overlap > 0 {
-        next_match.trim_front(overlap);
+    if capped_length > start_delta as usize {
+        next_match.trim_front(capped_length - start_delta as usize);
     }
 }
 
@@ -989,6 +805,7 @@ enum ResolveAction {
 
 /// Resolve overlapping matches (`current_match`, `next_match`, and potentially `third_match`).
 /// Encodes sequences to `output` and advances `cur`/`literal_start`.
+#[allow(clippy::too_many_arguments)]
 fn resolve_overlapping_matches(
     input: &[u8],
     output: &mut impl Sink,
@@ -1109,11 +926,13 @@ pub(super) fn compress_hash_chain_internal(
     let mut next_match;
 
     while cur <= end_pos_check {
-        let Some(found_match) = find_best_hash_chain_match(
+        let Some(found_match) = find_wider_hash_chain_match(
             hash_table,
             input,
             cur,
+            cur,
             match_limit,
+            0,
             ext_dict,
             stream_offset,
         ) else {
@@ -1128,10 +947,11 @@ pub(super) fn compress_hash_chain_internal(
         loop {
             debug_assert!(current_match.start_position as usize >= literal_start);
 
-            let Some(found_match) = find_following_wider_match(
+            let Some(found_match) = find_wider_match_before_end(
                 hash_table,
                 input,
                 &current_match,
+                2,
                 end_pos_check,
                 match_limit,
                 ext_dict,
@@ -1149,13 +969,15 @@ pub(super) fn compress_hash_chain_internal(
 
             next_match = found_match;
 
-            if followup_match_overlaps_previous_match(&previous_match, &current_match, &next_match)
-            {
+            let overlaps_previous = previous_match.start_position < current_match.start_position
+                && (next_match.start_position as usize)
+                    < current_match.start_position as usize + previous_match.match_length as usize;
+            if overlaps_previous {
                 current_match = previous_match;
             }
             debug_assert!(next_match.start_position >= current_match.start_position);
 
-            if next_match_starts_too_close(&current_match, &next_match) {
+            if next_match.start_position - current_match.start_position < 3 {
                 current_match = next_match;
                 continue;
             }

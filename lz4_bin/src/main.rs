@@ -42,8 +42,6 @@ const LZ_EXTENSION: &str = ".lz4";
 fn main() -> Result<()> {
     let opts: Options = argh::from_env();
 
-    let level = opts.level;
-
     let input_file = opts.input_file.filter(|f| f.as_os_str() != "-");
 
     if let Some(file) = input_file {
@@ -53,7 +51,7 @@ fn main() -> Result<()> {
             opts.clean,
             opts.force,
             opts.decompress,
-            level,
+            opts.level,
             opts.block_size,
             true,
         )?;
@@ -76,13 +74,17 @@ fn main() -> Result<()> {
             };
         } else {
             let frame_info = create_frame_info(opts.block_size);
+            let level = opts.level.unwrap_or(1);
             match &mut out {
                 Ok(f) => {
-                    let mut wtr = create_encoder(frame_info, f, level);
+                    let mut wtr =
+                        lz4_flex::frame::FrameEncoder::with_compression_level(frame_info, f, level);
                     io::copy(&mut stdin, &mut wtr)?;
                 }
                 Err(stdout) => {
-                    let mut wtr = create_encoder(frame_info, stdout, level);
+                    let mut wtr = lz4_flex::frame::FrameEncoder::with_compression_level(
+                        frame_info, stdout, level,
+                    );
                     io::copy(&mut stdin, &mut wtr)?;
                 }
             };
@@ -95,29 +97,13 @@ fn main() -> Result<()> {
 fn create_frame_info(block_size: Option<u8>) -> lz4_flex::frame::FrameInfo {
     use lz4_flex::frame::BlockSize;
     let mut frame_info = lz4_flex::frame::FrameInfo::new();
-    if let Some(bs) = block_size {
-        frame_info.block_size = match bs {
-            4 => BlockSize::Max64KB,
-            5 => BlockSize::Max256KB,
-            6 => BlockSize::Max1MB,
-            7 => BlockSize::Max4MB,
-            _ => BlockSize::Max4MB, // default to 4MB
-        };
-    } else {
-        frame_info.block_size = BlockSize::Max4MB; // default to 4MB like C lz4
-    }
+    frame_info.block_size = match block_size {
+        Some(4) => BlockSize::Max64KB,
+        Some(5) => BlockSize::Max256KB,
+        Some(6) => BlockSize::Max1MB,
+        _ => BlockSize::Max4MB, // default to 4MB like C lz4
+    };
     frame_info
-}
-
-fn create_encoder<W: io::Write>(
-    frame_info: lz4_flex::frame::FrameInfo,
-    wtr: W,
-    level: Option<u8>,
-) -> lz4_flex::frame::FrameEncoder<W> {
-    match level {
-        Some(lvl) => lz4_flex::frame::FrameEncoder::with_compression_level(frame_info, wtr, lvl),
-        _ => lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, wtr),
-    }
 }
 
 fn handle_file(
@@ -188,7 +174,11 @@ fn handle_file(
 
         let out_file = File::create(&output)?;
         let frame_info = create_frame_info(block_size);
-        let mut compressor = create_encoder(frame_info, TrackWriteSize::new(out_file), level);
+        let mut compressor = lz4_flex::frame::FrameEncoder::with_compression_level(
+            frame_info,
+            TrackWriteSize::new(out_file),
+            level.unwrap_or(1),
+        );
         let input_size = io::copy(&mut in_file, &mut compressor)?;
 
         let output_size = compressor.finish()?.written;

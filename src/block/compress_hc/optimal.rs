@@ -6,7 +6,15 @@ use crate::sink::Sink;
 use alloc::vec;
 
 use super::hash_chain::{find_longer_hash_chain_match, HashTableHCU32};
-use super::{HcCompressionStrategy, HcLevelParams, LZ4_OPT_NUM, RUN_MASK, TRAILING_LITERALS};
+
+/// Size of the optimal parsing buffer
+pub(super) const LZ4_OPT_NUM: usize = 1 << 12; // 4096
+
+/// Number of trailing literals to consider after last match
+const TRAILING_LITERALS: usize = 3;
+
+/// Run mask for literal/match length encoding
+const RUN_MASK: i32 = 15;
 
 /// Optimal parsing state for a single position.
 /// Matches C's LZ4HC_optimal_t layout (4x i32 = 16 bytes).
@@ -39,8 +47,8 @@ impl OptimalState {
 #[inline]
 fn literals_price(lit_len: i32) -> i32 {
     let mut price = lit_len;
-    if lit_len >= RUN_MASK as i32 {
-        price += 1 + (lit_len - RUN_MASK as i32) / 255;
+    if lit_len >= RUN_MASK {
+        price += 1 + (lit_len - RUN_MASK) / 255;
     }
     price
 }
@@ -49,29 +57,32 @@ fn literals_price(lit_len: i32) -> i32 {
 #[inline]
 fn sequence_price(lit_len: i32, match_len: i32) -> i32 {
     // token + 16-bit offset
-    let mut price: i32 = 1 + 2;
-
-    // literal length encoding
-    price += literals_price(lit_len);
+    let mut price: i32 = 1 + 2 + literals_price(lit_len);
 
     // match length encoding (match_len >= MINMATCH)
     let match_length_code = match_len - MINMATCH as i32;
-    if match_length_code >= 15 {
-        price += 1 + (match_length_code - 15) / 255;
+    if match_length_code >= RUN_MASK {
+        price += 1 + (match_length_code - RUN_MASK) / 255;
     }
 
     price
 }
 
-/// Reverse the optimal parse path: walk backward from `start_state_index`, swapping each
-/// state's `(match_len, match_offset)` with the values from the next step forward.
-/// After this, `optimal_states[0..last_match_state_index)` can be read forward to emit sequences.
+/// Walk backward from `start_state_index` to reverse the optimal parse path, then emit
+/// LZ4 sequences forward over `optimal_states[0..end_state_index)`.
+/// `match_len == 1` means a single literal byte.
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn reverse_optimal_parse_path(
+fn reverse_and_encode_path(
     optimal_states: &mut [OptimalState],
     start_state_index: usize,
     mut match_length: i32,
     mut match_offset: i32,
+    end_state_index: usize,
+    input: &[u8],
+    literal_start: &mut usize,
+    cur: &mut usize,
+    output: &mut impl Sink,
 ) {
     let mut optimal_state_index = start_state_index;
     loop {
@@ -86,21 +97,9 @@ fn reverse_optimal_parse_path(
         }
         optimal_state_index -= next_match_length as usize;
     }
-}
 
-/// Emit LZ4 sequences from optimal states `optimal_states[0..last_match_state_index)`.
-/// `match_len == 1` means one literal step.
-#[inline]
-fn encode_optimal_parse_path(
-    optimal_states: &[OptimalState],
-    last_match_state_index: usize,
-    input: &[u8],
-    literal_start: &mut usize,
-    cur: &mut usize,
-    output: &mut impl Sink,
-) {
     let mut optimal_state_index = 0usize;
-    while optimal_state_index < last_match_state_index {
+    while optimal_state_index < end_state_index {
         let match_length = optimal_states[optimal_state_index].match_len as usize;
         let match_offset = optimal_states[optimal_state_index].match_offset as u16;
 
@@ -111,7 +110,9 @@ fn encode_optimal_parse_path(
         }
 
         encode_sequence(
-            &input[*literal_start..*cur],
+            input,
+            *literal_start,
+            *cur - *literal_start,
             output,
             match_offset,
             match_length - MINMATCH,
@@ -124,46 +125,13 @@ fn encode_optimal_parse_path(
 }
 
 #[inline]
-fn initialize_literal_states(optimal_states: &mut [OptimalState], literal_length: i32) {
-    for literal_step in 0..MINMATCH as i32 {
-        let state = &mut optimal_states[literal_step as usize];
-        state.match_len = 1;
-        state.match_offset = 0;
-        state.lit_len = literal_length + literal_step;
-        state.path_cost = literals_price(literal_length + literal_step);
-    }
-}
-
-#[inline]
-fn initialize_first_match_states(
-    optimal_states: &mut [OptimalState],
-    literal_length: i32,
-    first_match_length: usize,
-    first_match_offset: u16,
-) -> usize {
-    debug_assert!(first_match_length < LZ4_OPT_NUM);
-    for match_length in MINMATCH..=first_match_length {
-        let state = &mut optimal_states[match_length];
-        state.match_len = match_length as i32;
-        state.match_offset = first_match_offset as i32;
-        state.lit_len = literal_length;
-        state.path_cost = sequence_price(literal_length, match_length as i32);
-    }
-    first_match_length
-}
-
-#[inline]
 fn fill_trailing_literal_states(
     optimal_states: &mut [OptimalState],
     last_match_state_index: usize,
 ) {
     let base_path_cost = optimal_states[last_match_state_index].path_cost;
     for trailing_literal_length in 1..=TRAILING_LITERALS as i32 {
-        let state_index = last_match_state_index + trailing_literal_length as usize;
-        if state_index >= optimal_states.len() {
-            break;
-        }
-        let state = &mut optimal_states[state_index];
+        let state = &mut optimal_states[last_match_state_index + trailing_literal_length as usize];
         state.match_len = 1;
         state.match_offset = 0;
         state.lit_len = trailing_literal_length;
@@ -177,35 +145,15 @@ fn should_skip_optimal_search(
     scan_offset: usize,
     full_optimal_update: bool,
 ) -> bool {
+    let next_is_cheaper =
+        optimal_states[scan_offset + 1].path_cost <= optimal_states[scan_offset].path_cost;
     if full_optimal_update {
-        optimal_states[scan_offset + 1].path_cost <= optimal_states[scan_offset].path_cost
+        next_is_cheaper
             && optimal_states[scan_offset + MINMATCH].path_cost
                 < optimal_states[scan_offset].path_cost + 3
     } else {
-        optimal_states[scan_offset + 1].path_cost <= optimal_states[scan_offset].path_cost
+        next_is_cheaper
     }
-}
-
-#[inline]
-fn minimum_match_length_to_improve(
-    full_optimal_update: bool,
-    last_match_state_index: usize,
-    scan_offset: usize,
-) -> usize {
-    if full_optimal_update {
-        MINMATCH - 1
-    } else {
-        last_match_state_index - scan_offset
-    }
-}
-
-#[inline]
-fn should_encode_optimal_match_early(
-    match_length: usize,
-    scan_offset: usize,
-    sufficient_match_len: usize,
-) -> bool {
-    match_length >= sufficient_match_len || match_length + scan_offset >= LZ4_OPT_NUM
 }
 
 #[inline]
@@ -229,31 +177,6 @@ fn update_literal_states_before_match(optimal_states: &mut [OptimalState], scan_
 }
 
 #[inline]
-fn match_price_from_state(
-    optimal_states: &[OptimalState],
-    scan_offset: usize,
-    match_length: i32,
-) -> (i32, i32) {
-    if optimal_states[scan_offset].match_len == 1 {
-        let literal_length = optimal_states[scan_offset].lit_len;
-        let previous_sequence_cost = if scan_offset as i32 > literal_length {
-            optimal_states[scan_offset - literal_length as usize].path_cost
-        } else {
-            0
-        };
-        (
-            literal_length,
-            previous_sequence_cost + sequence_price(literal_length, match_length),
-        )
-    } else {
-        (
-            0,
-            optimal_states[scan_offset].path_cost + sequence_price(0, match_length),
-        )
-    }
-}
-
-#[inline]
 fn update_match_states_from_position(
     optimal_states: &mut [OptimalState],
     scan_offset: usize,
@@ -261,16 +184,26 @@ fn update_match_states_from_position(
     new_match_offset: u16,
     last_match_state_index: &mut usize,
 ) {
-    let capped_match_length = new_match_length.min(LZ4_OPT_NUM - scan_offset - 1);
-    for match_length in MINMATCH..=capped_match_length {
+    let (literal_prefix_length, base_cost) = if optimal_states[scan_offset].match_len == 1 {
+        let literal_length = optimal_states[scan_offset].lit_len;
+        let previous_sequence_cost = if scan_offset as i32 > literal_length {
+            optimal_states[scan_offset - literal_length as usize].path_cost
+        } else {
+            0
+        };
+        (literal_length, previous_sequence_cost)
+    } else {
+        (0, optimal_states[scan_offset].path_cost)
+    };
+
+    for match_length in MINMATCH..=new_match_length {
         let state_index = scan_offset + match_length;
-        let (literal_prefix_length, path_cost) =
-            match_price_from_state(optimal_states, scan_offset, match_length as i32);
+        let path_cost = base_cost + sequence_price(literal_prefix_length, match_length as i32);
 
         if state_index > *last_match_state_index + TRAILING_LITERALS
             || path_cost <= optimal_states[state_index].path_cost
         {
-            if match_length == capped_match_length && *last_match_state_index < state_index {
+            if match_length == new_match_length && *last_match_state_index < state_index {
                 *last_match_state_index = state_index;
             }
             let state = &mut optimal_states[state_index];
@@ -282,39 +215,14 @@ fn update_match_states_from_position(
     }
 }
 
-#[inline]
-fn finish_optimal_parse_path(
-    optimal_states: &mut [OptimalState],
-    last_match_state_index: usize,
-    input: &[u8],
-    literal_start: &mut usize,
-    cur: &mut usize,
-    output: &mut impl Sink,
-) {
-    let match_length = optimal_states[last_match_state_index].match_len;
-    let match_offset = optimal_states[last_match_state_index].match_offset;
-    reverse_optimal_parse_path(
-        optimal_states,
-        last_match_state_index - match_length as usize,
-        match_length,
-        match_offset,
-    );
-    encode_optimal_parse_path(
-        optimal_states,
-        last_match_state_index,
-        input,
-        literal_start,
-        cur,
-        output,
-    );
-}
-
 /// Internal optimal parsing compression implementation
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compress_opt_internal(
     input: &[u8],
     input_pos: usize,
     output: &mut impl Sink,
-    level_params: HcLevelParams,
+    sufficient_match_len: usize,
+    full_optimal_update: bool,
     hash_table: &mut HashTableHCU32,
     ext_dict: &[u8],
     stream_offset: usize,
@@ -332,23 +240,12 @@ pub(super) fn compress_opt_internal(
     // Do not extend matches into the last `LAST_LITERALS` bytes (they are literals).
     let match_limit = input_end - LAST_LITERALS;
 
-    debug_assert_eq!(
-        level_params.strategy,
-        HcCompressionStrategy::Optimal,
-        "compress_opt_internal is only for optimal (levels 10–12)"
-    );
-    let HcLevelParams {
-        sufficient_match_len,
-        full_optimal_update,
-        ..
-    } = level_params;
-
     let mut literal_start = input_pos;
     let mut cur = input_pos;
     let mut optimal_states = vec![OptimalState::SENTINEL; LZ4_OPT_NUM + TRAILING_LITERALS];
     let sufficient_match_len = sufficient_match_len.min(LZ4_OPT_NUM - 1);
 
-    while cur <= end_pos_check {
+    'outer: while cur <= end_pos_check {
         let literal_length = (cur - literal_start) as i32;
 
         let (first_match_length, first_match_offset) = find_longer_hash_chain_match(
@@ -368,7 +265,9 @@ pub(super) fn compress_opt_internal(
 
         if first_match_length >= sufficient_match_len {
             encode_sequence(
-                &input[literal_start..cur],
+                input,
+                literal_start,
+                cur - literal_start,
                 output,
                 first_match_offset,
                 first_match_length - MINMATCH,
@@ -378,16 +277,27 @@ pub(super) fn compress_opt_internal(
             continue;
         }
 
-        initialize_literal_states(&mut optimal_states, literal_length);
-        let mut last_match_state_index = initialize_first_match_states(
-            &mut optimal_states,
-            literal_length,
-            first_match_length,
-            first_match_offset,
-        );
+        for (literal_step, state) in optimal_states[..MINMATCH].iter_mut().enumerate() {
+            let lit_len = literal_length + literal_step as i32;
+            state.match_len = 1;
+            state.match_offset = 0;
+            state.lit_len = lit_len;
+            state.path_cost = literals_price(lit_len);
+        }
+        for (offset, state) in optimal_states[MINMATCH..=first_match_length]
+            .iter_mut()
+            .enumerate()
+        {
+            let match_length = (MINMATCH + offset) as i32;
+            state.match_len = match_length;
+            state.match_offset = first_match_offset as i32;
+            state.lit_len = literal_length;
+            state.path_cost = sequence_price(literal_length, match_length);
+        }
+
+        let mut last_match_state_index = first_match_length;
         fill_trailing_literal_states(&mut optimal_states, last_match_state_index);
 
-        let mut encoded_prefix_early = false;
         let mut scan_offset = 1usize;
         while scan_offset < last_match_state_index {
             let scan_pos = cur + scan_offset;
@@ -400,11 +310,11 @@ pub(super) fn compress_opt_internal(
                 continue;
             }
 
-            let minimum_match_length = minimum_match_length_to_improve(
-                full_optimal_update,
-                last_match_state_index,
-                scan_offset,
-            );
+            let minimum_match_length = if full_optimal_update {
+                MINMATCH - 1
+            } else {
+                last_match_state_index - scan_offset
+            };
             let (new_match_length, new_match_offset) = find_longer_hash_chain_match(
                 hash_table,
                 input,
@@ -420,28 +330,21 @@ pub(super) fn compress_opt_internal(
             }
             let new_match_length = new_match_length as usize;
 
-            if should_encode_optimal_match_early(
-                new_match_length,
-                scan_offset,
-                sufficient_match_len,
-            ) {
-                last_match_state_index = scan_offset + 1;
-                reverse_optimal_parse_path(
+            if new_match_length >= sufficient_match_len
+                || new_match_length + scan_offset >= LZ4_OPT_NUM
+            {
+                reverse_and_encode_path(
                     &mut optimal_states,
                     scan_offset,
                     new_match_length as i32,
                     new_match_offset as i32,
-                );
-                encode_optimal_parse_path(
-                    &optimal_states,
-                    last_match_state_index,
+                    scan_offset + 1,
                     input,
                     &mut literal_start,
                     &mut cur,
                     output,
                 );
-                encoded_prefix_early = true;
-                break;
+                continue 'outer;
             }
 
             update_literal_states_before_match(&mut optimal_states, scan_offset);
@@ -456,12 +359,12 @@ pub(super) fn compress_opt_internal(
             scan_offset += 1;
         }
 
-        if encoded_prefix_early {
-            continue;
-        }
-
-        finish_optimal_parse_path(
+        let last_state = optimal_states[last_match_state_index];
+        reverse_and_encode_path(
             &mut optimal_states,
+            last_match_state_index - last_state.match_len as usize,
+            last_state.match_len,
+            last_state.match_offset,
             last_match_state_index,
             input,
             &mut literal_start,

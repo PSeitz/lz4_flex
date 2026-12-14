@@ -10,7 +10,8 @@ use crate::sink::Sink;
 use alloc::boxed::Box;
 use alloc::vec;
 
-use super::{TWO_HASH_TABLES_HASHTABLE_SIZE, TWO_HASH_TABLES_HASH_LOG};
+const TWO_HASH_TABLES_HASH_LOG: usize = 15;
+const TWO_HASH_TABLES_HASHTABLE_SIZE: usize = 1 << TWO_HASH_TABLES_HASH_LOG;
 
 /// Two hash tables keyed by 4-byte and 8-byte input sequences.
 pub(super) struct TwoHashTables {
@@ -30,22 +31,6 @@ impl TwoHashTables {
                 .try_into()
                 .unwrap(),
         }
-    }
-
-    /// Reset the table for reuse by zeroing both hash tables.
-    /// Reset the table for reuse.
-    ///
-    /// Stale entries are harmless: `resolve_candidate` bounds-checks every
-    /// position before use, so old entries just fail the match attempt.
-    /// Skipping the 128 KB memset is a large win for small inputs.
-    pub(super) fn reset(&mut self) {
-        // Intentionally not zeroed — see resolve_candidate.
-    }
-
-    /// Prepare the table for a new linked block without clearing entries.
-    #[cfg(feature = "frame")]
-    pub(super) fn prepare_linked_block(&mut self) {
-        // Hash tables persist; no action needed since entries are absolute positions.
     }
 
     /// Subtract `delta` from every absolute position stored in both hash tables.
@@ -80,12 +65,11 @@ impl TwoHashTables {
         input: &[u8],
         match_start: usize,
         match_end: usize,
-        input_end: usize,
         stream_offset: usize,
     ) {
-        // The furthest read is an 8-byte hash at match_end - 2, needing match_end + 6 <= input_end.
+        // The furthest read is an 8-byte hash at match_end - 2, needing match_end + 6 <= input.len().
         // Since match_start <= match_end - MINMATCH, all match_start positions are also safe.
-        if match_end + 6 > input_end {
+        if match_end + 6 > input.len() {
             return;
         }
 
@@ -146,76 +130,36 @@ struct TwoHashTablesMatchFinder<'a, const USE_DICT: bool> {
     ext_dict: &'a [u8],
     table: &'a mut TwoHashTables,
     stream_offset: usize,
-    ext_dict_stream_offset: usize,
-    end_pos_check: usize,
-    match_limit: usize,
-    input_end: usize,
 }
 
 impl<'a, const USE_DICT: bool> TwoHashTablesMatchFinder<'a, USE_DICT> {
-    #[inline]
-    fn new(
-        input: &'a [u8],
-        ext_dict: &'a [u8],
-        table: &'a mut TwoHashTables,
-        stream_offset: usize,
-        end_pos_check: usize,
-        match_limit: usize,
-        input_end: usize,
-    ) -> Self {
-        let ext_dict_stream_offset = if USE_DICT {
-            stream_offset - ext_dict.len()
-        } else {
-            0
-        };
-
-        TwoHashTablesMatchFinder {
-            input,
-            ext_dict,
-            table,
-            stream_offset,
-            ext_dict_stream_offset,
-            end_pos_check,
-            match_limit,
-            input_end,
-        }
-    }
-
-    #[inline]
-    fn cur_absolute(&self, cur: usize) -> usize {
-        cur + self.stream_offset
-    }
-
     /// Resolve an absolute hash table position to a source slice and local index.
     /// Returns `None` if the candidate is out of range or unreachable.
     #[inline]
     fn resolve_candidate(&self, candidate: usize, cur: usize) -> Option<(&'a [u8], usize, usize)> {
-        let distance = self.cur_absolute(cur).wrapping_sub(candidate);
-        if distance == 0 || distance > MAX_DISTANCE {
+        let cur_absolute = cur + self.stream_offset;
+        if candidate >= cur_absolute {
+            return None;
+        }
+        let distance = cur_absolute - candidate;
+        if distance > MAX_DISTANCE {
             return None;
         }
 
         if candidate >= self.stream_offset {
-            let local_pos = candidate - self.stream_offset;
-            if local_pos >= self.input.len() {
-                return None;
-            }
-            return Some((self.input, local_pos, distance));
+            return Some((self.input, candidate - self.stream_offset, distance));
         }
 
         if !USE_DICT {
             return None;
         }
 
-        if candidate < self.ext_dict_stream_offset {
+        let ext_dict_stream_offset = self.stream_offset - self.ext_dict.len();
+        if candidate < ext_dict_stream_offset {
             return None;
         }
 
-        let local_pos = candidate - self.ext_dict_stream_offset;
-        if local_pos >= self.ext_dict.len() {
-            return None;
-        }
-        Some((self.ext_dict, local_pos, distance))
+        Some((self.ext_dict, candidate - ext_dict_stream_offset, distance))
     }
 
     #[inline(always)]
@@ -232,7 +176,7 @@ impl<'a, const USE_DICT: bool> TwoHashTablesMatchFinder<'a, USE_DICT> {
             &mut match_end,
             source,
             candidate,
-            self.match_limit,
+            self.input.len() - END_OFFSET,
         );
         if match_length < MINMATCH {
             return None;
@@ -251,8 +195,7 @@ impl<'a, const USE_DICT: bool> TwoHashTablesMatchFinder<'a, USE_DICT> {
     fn probe_8byte(&mut self, cur: usize) -> Option<MatchCandidate<'a>> {
         let hash = get_hash8_two_hash_tables(self.input, cur);
         let candidate = self.table.table_8byte[hash] as usize;
-        let cur_absolute = self.cur_absolute(cur);
-        self.table.table_8byte[hash] = cur_absolute as u32;
+        self.table.table_8byte[hash] = (cur + self.stream_offset) as u32;
         let (source, candidate, distance) = self.resolve_candidate(candidate, cur)?;
         self.probe_candidate(cur, source, candidate, distance)
     }
@@ -261,8 +204,7 @@ impl<'a, const USE_DICT: bool> TwoHashTablesMatchFinder<'a, USE_DICT> {
     fn probe_4byte(&mut self, cur: usize) -> Option<MatchCandidate<'a>> {
         let hash = get_hash4_two_hash_tables(self.input, cur);
         let candidate = self.table.table_4byte[hash] as usize;
-        let cur_absolute = self.cur_absolute(cur);
-        self.table.table_4byte[hash] = cur_absolute as u32;
+        self.table.table_4byte[hash] = (cur + self.stream_offset) as u32;
         let (source, candidate, distance) = self.resolve_candidate(candidate, cur)?;
 
         // We have this additional check for 4-byte matches to avoid calling `probe_candidate` and
@@ -273,7 +215,7 @@ impl<'a, const USE_DICT: bool> TwoHashTablesMatchFinder<'a, USE_DICT> {
         // The common_bytes logic is not that expensive for the unsafe version.
         #[cfg(feature = "safe-encode")]
         {
-            if source.len().saturating_sub(candidate) < MINMATCH {
+            if source.len() - candidate < MINMATCH {
                 return None;
             }
 
@@ -294,9 +236,10 @@ impl<'a, const USE_DICT: bool> TwoHashTablesMatchFinder<'a, USE_DICT> {
     fn upgrade_with_8byte_lookahead(
         &mut self,
         cur: usize,
+        end_pos_check: usize,
         match_candidate: &mut MatchCandidate<'a>,
     ) {
-        if cur >= self.end_pos_check {
+        if cur >= end_pos_check {
             return;
         }
 
@@ -316,8 +259,7 @@ impl<'a, const USE_DICT: bool> TwoHashTablesMatchFinder<'a, USE_DICT> {
             return;
         }
 
-        let lookahead_absolute = self.cur_absolute(lookahead_cur);
-        self.table.table_8byte[lookahead_hash] = lookahead_absolute as u32;
+        self.table.table_8byte[lookahead_hash] = (lookahead_cur + self.stream_offset) as u32;
         *match_candidate = lookahead_match;
     }
 
@@ -341,15 +283,12 @@ impl<'a, const USE_DICT: bool> TwoHashTablesMatchFinder<'a, USE_DICT> {
         // probe_candidate already counted forward; backtracking only extends backwards.
         let match_end = match_candidate.cur + match_candidate.match_length;
 
-        self.table.insert_match_hashes(
-            self.input,
-            match_start,
-            match_end,
-            self.input_end,
-            self.stream_offset,
-        );
+        self.table
+            .insert_match_hashes(self.input, match_start, match_end, self.stream_offset);
         encode_sequence(
-            &self.input[literal_start..match_start],
+            self.input,
+            literal_start,
+            match_start - literal_start,
             output,
             match_candidate.offset,
             match_end - match_start - MINMATCH,
@@ -376,28 +315,19 @@ pub(super) fn compress_two_hash_tables_internal<const USE_DICT: bool>(
         return Ok(output.pos() - output_start);
     }
 
-    if USE_DICT {
-        assert!(ext_dict.len() <= stream_offset);
-    } else {
-        assert!(ext_dict.is_empty());
-    }
+    debug_assert!(!USE_DICT || ext_dict.len() <= stream_offset);
+    debug_assert!(USE_DICT || ext_dict.is_empty());
 
     let mut cur = input_pos;
     let mut literal_start = input_pos;
-    let input_end = input.len();
-    // Inclusive max main-loop `cur`: at least `MFLIMIT` bytes remain from `cur` to `input_end`.
-    let end_pos_check = input_end.saturating_sub(MFLIMIT);
-    // Exclusive end for extending matches: last `END_OFFSET` bytes are handled as literals/trailer.
-    let match_limit = input_end - END_OFFSET;
-    let mut match_finder = TwoHashTablesMatchFinder::<USE_DICT>::new(
+    // Inclusive max main-loop `cur`: at least `MFLIMIT` bytes remain from `cur` to `input.len()`.
+    let end_pos_check = input.len() - MFLIMIT;
+    let mut match_finder = TwoHashTablesMatchFinder::<USE_DICT> {
         input,
         ext_dict,
-        two_hash_tables,
+        table: two_hash_tables,
         stream_offset,
-        end_pos_check,
-        match_limit,
-        input_end,
-    );
+    };
 
     while cur <= end_pos_check {
         if let Some(match_candidate) = match_finder.probe_8byte(cur) {
@@ -408,7 +338,7 @@ pub(super) fn compress_two_hash_tables_internal<const USE_DICT: bool>(
 
         // Try 4-byte hash, then look one byte ahead in the 8-byte table for a better match.
         if let Some(mut match_candidate) = match_finder.probe_4byte(cur) {
-            match_finder.upgrade_with_8byte_lookahead(cur, &mut match_candidate);
+            match_finder.upgrade_with_8byte_lookahead(cur, end_pos_check, &mut match_candidate);
             cur = match_finder.encode_match(output, literal_start, match_candidate);
             literal_start = cur;
             continue;
@@ -418,9 +348,6 @@ pub(super) fn compress_two_hash_tables_internal<const USE_DICT: bool>(
         cur += 1 + ((cur - literal_start) >> 9);
     }
 
-    if literal_start < input_end {
-        handle_last_literals(output, &input[literal_start..]);
-    }
-
+    handle_last_literals(output, &input[literal_start..]);
     Ok(output.pos() - output_start)
 }
