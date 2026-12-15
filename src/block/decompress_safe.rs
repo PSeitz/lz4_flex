@@ -38,7 +38,7 @@ pub(super) fn read_integer(input: &[u8], input_pos: &mut usize) -> Result<usize,
             .get(*input_pos)
             .ok_or(DecompressError::ExpectedAnotherByte)?;
         *input_pos += 1;
-        n += extra as usize;
+        n = n.saturating_add(extra as usize);
 
         // We continue if we got 255, break otherwise.
         if extra != 0xFF {
@@ -186,7 +186,8 @@ pub(crate) fn decompress_internal<const USE_DICT: bool, S: Sink>(
             if literal_length == 15 {
                 // The literal_length length took the maximal value, indicating that there is more
                 // than 15 literal_length bytes. We read the extra integer.
-                literal_length += read_integer(input, &mut input_pos)?;
+                let extra = read_integer(input, &mut input_pos)?;
+                literal_length = literal_length.saturating_add(extra);
             }
 
             if literal_length > input.len() - input_pos {
@@ -222,13 +223,14 @@ pub(crate) fn decompress_internal<const USE_DICT: bool, S: Sink>(
         if match_length == MINMATCH + 15 {
             // The match length took the maximal value, indicating that there is more bytes. We
             // read the extra integer.
-            match_length += read_integer(input, &mut input_pos)?;
+            let extra = read_integer(input, &mut input_pos)?;
+            match_length = match_length.saturating_add(extra);
         }
 
         // could be skipped with unchecked-decode
-        if output.pos() + match_length > output.capacity() {
+        if match_length > output.capacity() - output.pos() {
             return Err(DecompressError::OutputTooSmall {
-                expected: output.pos() + match_length,
+                expected: output.pos().saturating_add(match_length),
                 actual: output.capacity(),
             });
         }

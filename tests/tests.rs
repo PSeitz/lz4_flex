@@ -350,6 +350,27 @@ mod checked_decode {
     }
 }
 
+// On a 32 bit target a run of 0xFF extension bytes can push a literal or match length past
+// usize::MAX. Reaching that point on a 64 bit target would take more extension bytes than fit in
+// memory, so the test only runs where the overflow is reachable.
+#[test]
+fn extended_length_integer_overflow() {
+    if usize::BITS > 32 {
+        return;
+    }
+    // literal length 0, offset 1, match length nibble 15, so the length continues in the
+    // extension bytes that follow
+    let mut input: Vec<u8> = vec![0x0F, 0x01, 0x00];
+    input.extend(iter::repeat(0xFFu8).take(usize::MAX / 255 - 1));
+    input.push(0xED);
+
+    let mut output = [0u8; 32];
+    assert!(matches!(
+        lz4_flex::block::decompress_into(&input, &mut output),
+        Err(lz4_flex::block::DecompressError::OutputTooSmall { .. })
+    ));
+}
+
 #[test]
 fn test_end_offset() {
     // the last 5 bytes need to be literals, so the last match block is not allowed to match to the

@@ -151,7 +151,7 @@ pub(super) fn read_integer_ptr(
         }
         let extra = unsafe { input_ptr.read() };
         *input_ptr = unsafe { input_ptr.add(1) };
-        n += extra as usize;
+        n = n.saturating_add(extra as usize);
 
         // We continue if we got 255, break otherwise.
         if extra != 0xFF {
@@ -345,7 +345,8 @@ pub(crate) fn decompress_internal<const USE_DICT: bool, S: Sink>(
             if literal_length == 15 {
                 // The literal_length length took the maximal value, indicating that there is more
                 // than 15 literal_length bytes. We read the extra integer.
-                literal_length += read_integer_ptr(&mut input_ptr, input_ptr_end)? as usize;
+                let extra = read_integer_ptr(&mut input_ptr, input_ptr_end)?;
+                literal_length = literal_length.saturating_add(extra);
             }
 
             // could be skipped with unchecked-decode
@@ -396,7 +397,8 @@ pub(crate) fn decompress_internal<const USE_DICT: bool, S: Sink>(
         if match_length == MINMATCH + 15 {
             // The match length took the maximal value, indicating that there is more bytes. We
             // read the extra integer.
-            match_length += read_integer_ptr(&mut input_ptr, input_ptr_end)? as usize;
+            let extra = read_integer_ptr(&mut input_ptr, input_ptr_end)?;
+            match_length = match_length.saturating_add(extra);
         }
 
         // We now copy from the already decompressed buffer. This allows us for storing duplicates
@@ -410,7 +412,7 @@ pub(crate) fn decompress_internal<const USE_DICT: bool, S: Sink>(
             }
             if match_length > unsafe { output_end.offset_from(output_ptr) as usize } {
                 return Err(DecompressError::OutputTooSmall {
-                    expected: output_len + match_length,
+                    expected: output_len.saturating_add(match_length),
                     actual: output.capacity(),
                 });
             }
