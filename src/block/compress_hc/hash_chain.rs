@@ -1,4 +1,4 @@
-use crate::block::compress::count_same_bytes;
+use crate::block::compress::{count_common_bytes_at, count_same_bytes};
 use crate::block::{
     encode_sequence, handle_last_literals, CompressError, LAST_LITERALS, LZ4_MIN_LENGTH, MFLIMIT,
     MINMATCH,
@@ -6,10 +6,12 @@ use crate::block::{
 use crate::sink::Sink;
 use alloc::boxed::Box;
 use alloc::vec;
+use core::num::NonZeroU16;
 
 use super::MAX_DISTANCE_HC;
 
 const HASHTABLE_SIZE_HC: usize = 1 << 15;
+const CHAIN_MASK: usize = MAX_DISTANCE_HC - 1;
 const OPTIMAL_MATCH_LENGTH: usize = 32;
 const MATCH_LENGTH_MASK: usize = 31;
 
@@ -22,13 +24,11 @@ const MATCH_LENGTH_MASK: usize = 31;
 pub(super) struct HashTableHCU32 {
     /// Primary hash table: maps a 15-bit hash of each 4-byte sequence to the
     /// most recent input position (as `u32`) where that hash was seen.
-    /// Fixed size of 2^15 entries, matching the output range of `hash_hc`.
     dictionary: Box<[u32; HASHTABLE_SIZE_HC]>,
     /// Chain table: stores a backward delta (as `u16`) at each position,
     /// pointing to the previous position with the same hash. Indexed by
-    /// `pos & chain_mask()`. Dynamically sized (power of 2, up to
-    /// `MAX_DISTANCE_HC`) based on input length, enabling efficient masking.
-    chain_table: Box<[u16]>,
+    /// `pos & CHAIN_MASK`.
+    chain_table: Box<[u16; MAX_DISTANCE_HC]>,
     /// Next input position to be inserted into the hash/chain tables.
     /// Positions below this have already been indexed; the compressor
     /// lazily inserts up to the current search offset on demand.
@@ -41,41 +41,54 @@ pub(super) struct HashTableHCU32 {
 
 /// A single LZ4 back-reference match.
 ///
-/// Uses `u32`/`u16` fields (12 bytes total vs 24 with `usize` on 64-bit) to reduce
-/// stack pressure in the HC inner loop, which juggles up to 4 `Match` structs.
+/// Packs `start_position` (low 32 bits) and `match_length` (high 32 bits) alongside a
+/// `NonZeroU16` offset so `Option<Match>` is a 2-register `ScalarPair` (no `sret` stack slot).
 #[derive(Debug, Clone, Copy)]
-struct Match {
-    /// Byte position in the input where this match starts.
-    start_position: u32,
-    /// Length of the match in bytes (including the mandatory 4-byte minimum).
-    match_length: u32,
-    /// Distance back to the earlier occurrence being matched against.
-    offset: u16,
+pub(super) struct Match {
+    start_and_length: u64,
+    pub(super) offset: NonZeroU16,
 }
 
 impl Match {
     #[inline]
+    fn new(start_position: usize, match_length: usize, offset: NonZeroU16) -> Self {
+        Self {
+            start_and_length: (start_position as u32 as u64) | ((match_length as u32 as u64) << 32),
+            offset,
+        }
+    }
+
+    #[inline]
+    fn start(&self) -> usize {
+        self.start_and_length as u32 as usize
+    }
+
+    #[inline]
+    pub(super) fn length(&self) -> usize {
+        (self.start_and_length >> 32) as usize
+    }
+
+    #[inline]
+    fn set_length(&mut self, match_length: usize) {
+        self.start_and_length =
+            (self.start_and_length as u32 as u64) | ((match_length as u32 as u64) << 32);
+    }
+
+    #[inline]
     fn end(&self) -> usize {
-        self.start_position as usize + self.match_length as usize
+        self.start() + self.length()
     }
 
     /// Remove `bytes_to_skip` bytes from the beginning of the match, advancing the
     /// start position forward while shrinking the match length.
     /// Used to resolve overlaps between consecutive matches.
+    #[inline]
     fn trim_front(&mut self, bytes_to_skip: usize) {
-        self.start_position += bytes_to_skip as u32;
-        self.match_length = self.match_length.saturating_sub(bytes_to_skip as u32);
-    }
-
-    fn encode_to<S: Sink>(&self, input: &[u8], literal_start: usize, output: &mut S) {
-        encode_sequence(
-            input,
-            literal_start,
-            self.start_position as usize - literal_start,
-            output,
+        *self = Self::new(
+            self.start() + bytes_to_skip,
+            self.length().saturating_sub(bytes_to_skip),
             self.offset,
-            self.match_length as usize - MINMATCH,
-        )
+        );
     }
 }
 
@@ -115,14 +128,14 @@ fn count_pattern(input: &[u8], pos: usize, limit: usize, pattern: u32) -> usize 
     cur - pos
 }
 
-/// Like [`count_pattern`], but walks backward. `pattern` is one byte repeated
+/// Like [`count_pattern`], but walks backward toward index 0. `pattern` is one byte repeated
 /// four times in a `u32` (same encoding as [`count_pattern`]).
 /// Equivalent to C's LZ4HC_reverseCountPattern.
 #[inline]
-fn reverse_count_pattern(input: &[u8], pos: usize, low_limit: usize, pattern: u32) -> usize {
+fn reverse_count_pattern(input: &[u8], pos: usize, pattern: u32) -> usize {
     let mut cur = pos;
 
-    while cur >= low_limit + 4 {
+    while cur >= 4 {
         if crate::block::compress::get_batch(input, cur - 4) != pattern {
             break;
         }
@@ -130,7 +143,7 @@ fn reverse_count_pattern(input: &[u8], pos: usize, low_limit: usize, pattern: u3
     }
 
     let byte_val = pattern as u8;
-    while cur > low_limit && input[cur - 1] == byte_val {
+    while cur > 0 && input[cur - 1] == byte_val {
         cur -= 1;
     }
 
@@ -152,24 +165,37 @@ fn read_u32_from_two_slices(primary: &[u8], pos: usize, secondary: &[u8]) -> u32
     }
 }
 
-/// Check if two 4-byte sequences starting at the given positions are equal.
 #[inline]
-fn read_min_match_equals(input: &[u8], pos1: usize, pos2: usize) -> bool {
-    crate::block::compress::get_batch(input, pos1) == crate::block::compress::get_batch(input, pos2)
+fn hash_u32(batch: u32) -> usize {
+    (batch.wrapping_mul(2654435761u32) >> 17) as usize
 }
 
-/// Check whether the last two bytes of two spans of `length` starting at `pos1` and `pos2` match.
+/// Read 2 bytes at `pos` as native-endian `u16`.
 #[inline]
-fn end_bytes_match(input: &[u8], pos1: usize, pos2: usize, length: usize) -> bool {
-    let tail = length - 1;
+fn read_u16(input: &[u8], pos: usize) -> u16 {
     #[cfg(not(feature = "safe-encode"))]
     unsafe {
-        (input.as_ptr().add(pos1 + tail) as *const u16).read_unaligned()
-            == (input.as_ptr().add(pos2 + tail) as *const u16).read_unaligned()
+        (input.as_ptr().add(pos) as *const u16).read_unaligned()
     }
     #[cfg(feature = "safe-encode")]
     {
-        input[pos1 + tail] == input[pos2 + tail] && input[pos1 + tail + 1] == input[pos2 + tail + 1]
+        u16::from_ne_bytes(input[pos..pos + 2].try_into().unwrap())
+    }
+}
+
+/// Slice `input` starting at `start` for tail-byte comparisons.
+/// Under `safe-encode`, fixes the slice length to `cur + 2` so `candidate_relative < cur`
+/// eliminates bounds checks on `read_u16` in the chain-walk loop.
+#[inline]
+fn tail_slice_from(input: &[u8], start: usize, cur: usize) -> &[u8] {
+    #[cfg(feature = "safe-encode")]
+    {
+        &input[start..start + cur + 2]
+    }
+    #[cfg(not(feature = "safe-encode"))]
+    {
+        let _ = cur;
+        unsafe { input.get_unchecked(start..) }
     }
 }
 
@@ -226,24 +252,6 @@ fn count_forward_ext_dict(
     }
 }
 
-#[inline]
-fn get_hash_at(input: &[u8], pos: usize) -> usize {
-    (crate::block::compress::get_batch(input, pos).wrapping_mul(2654435761u32) >> 17) as usize
-}
-
-#[inline]
-fn chain_table_size(input_len: usize) -> usize {
-    input_len.clamp(256, MAX_DISTANCE_HC).next_power_of_two()
-}
-
-/// Count matching bytes forward. Delegates to the shared `count_same_bytes`
-/// with `input` as both slices (HC always matches within the same buffer).
-#[inline]
-fn count_common_bytes(input: &[u8], pos1: usize, pos2: usize, limit: usize) -> usize {
-    let mut cur = pos2;
-    count_same_bytes(input, &mut cur, input, pos1, limit)
-}
-
 /// Count matching bytes backward from `pos1` (bounded by 0) and `pos2` (bounded by `start_limit`).
 #[inline]
 fn count_common_bytes_backward(
@@ -253,13 +261,14 @@ fn count_common_bytes_backward(
     start_limit: usize,
 ) -> usize {
     let max_back = pos1.min(pos2 - start_limit);
+    let prefix1 = &input[..pos1];
+    let prefix2 = &input[..pos2];
     let mut len = 0;
 
     const STEP_SIZE: usize = core::mem::size_of::<usize>();
     while len + STEP_SIZE <= max_back {
-        let v1 = crate::block::compress::get_batch_arch(input, pos1 - len - STEP_SIZE);
-        let v2 = crate::block::compress::get_batch_arch(input, pos2 - len - STEP_SIZE);
-        let diff = v1 ^ v2;
+        let diff = crate::block::compress::get_batch_arch(prefix1, pos1 - len - STEP_SIZE)
+            ^ crate::block::compress::get_batch_arch(prefix2, pos2 - len - STEP_SIZE);
         if diff != 0 {
             return len + (diff.to_be().trailing_zeros() / 8) as usize;
         }
@@ -268,120 +277,63 @@ fn count_common_bytes_backward(
 
     #[cfg(target_pointer_width = "64")]
     if len + 4 <= max_back {
-        let v1 = crate::block::compress::get_batch(input, pos1 - len - 4);
-        let v2 = crate::block::compress::get_batch(input, pos2 - len - 4);
-        let diff = v1 ^ v2;
+        let diff = crate::block::compress::get_batch(prefix1, pos1 - len - 4)
+            ^ crate::block::compress::get_batch(prefix2, pos2 - len - 4);
         if diff != 0 {
             return len + (diff.to_be().trailing_zeros() / 8) as usize;
         }
         len += 4;
     }
 
-    while len < max_back && input[pos1 - len - 1] == input[pos2 - len - 1] {
+    while len < max_back && prefix1[pos1 - len - 1] == prefix2[pos2 - len - 1] {
         len += 1;
     }
 
     len
 }
 
-/// Count the match between `candidate` and `cur` in `input`.
-/// Returns 0 if the candidate does not match or cannot beat `best_match_length`.
-#[inline(always)]
-fn count_buffer_match(
-    input: &[u8],
-    candidate: usize,
-    cur: usize,
-    match_limit: usize,
-    best_match_length: usize,
-) -> usize {
-    let cant_beat_best =
-        best_match_length >= MINMATCH && !end_bytes_match(input, candidate, cur, best_match_length);
-    if cant_beat_best || !read_min_match_equals(input, candidate, cur) {
-        return 0;
-    }
-
-    MINMATCH + count_common_bytes(input, candidate + MINMATCH, cur + MINMATCH, match_limit)
-}
-
-/// Result of pattern/repeat chain optimization inside [`find_longer_hash_chain_match`]
-/// (mirrors LZ4HC repeat detection).
-enum PatternChainAction {
-    /// Continue with normal chain-step logic at the end of the loop body.
-    NoAction,
-    /// Set `candidate` and restart the search loop iteration (`continue`).
-    RetryCandidate(usize),
-    /// Exit the search loop (`break`).
-    StopSearch,
-}
-
-/// Which byte slice contains a hash-chain candidate position. Stored value is slice-relative.
-enum CandidateSource {
-    Input(usize),
-    ExternalDictionary(usize),
-    Unavailable,
-}
-
-#[inline(always)]
-fn candidate_source(
-    candidate: usize,
-    stream_offset: usize,
-    ext_dict_len: usize,
-) -> CandidateSource {
-    let ext_dict_stream_offset = stream_offset - ext_dict_len;
-    if candidate >= stream_offset {
-        return CandidateSource::Input(candidate - stream_offset);
-    }
-
-    if ext_dict_len != 0 && candidate >= ext_dict_stream_offset {
-        return CandidateSource::ExternalDictionary(candidate - ext_dict_stream_offset);
-    }
-
-    CandidateSource::Unavailable
-}
-
 impl HashTableHCU32 {
-    #[inline]
-    pub(super) fn new(max_attempts: usize, input_len: usize) -> Self {
-        // Dict table: fixed size, hash function already bounds to this range
-        let dictionary = vec![0u32; HASHTABLE_SIZE_HC]
-            .into_boxed_slice()
-            .try_into()
-            .unwrap();
-
-        // Chain table: dynamically sized based on input length
-        // min(input_len, MAX_DISTANCE_HC), at least 256, must be power of 2
-        let chain_size = chain_table_size(input_len);
-
+    #[cold]
+    #[inline(never)]
+    pub(super) fn new() -> Self {
         Self {
-            dictionary,
-            chain_table: vec![0u16; chain_size].into_boxed_slice(),
+            dictionary: vec![0u32; HASHTABLE_SIZE_HC]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            chain_table: vec![u16::MAX; MAX_DISTANCE_HC]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
             next_to_update: 0,
-            max_attempts,
+            max_attempts: 0,
         }
     }
 
-    /// Reset the table for reuse, re-zeroing both tables.
-    /// Avoids reallocation if the existing chain table is large enough.
+    /// Reset the table for a standalone block by advancing past all previously
+    /// written positions, only zeroing the dictionary when positions would approach `i32::MAX`.
+    /// Always returns a multiple of `MAX_DISTANCE_HC` so relative positions share the same
+    /// `chain_table` indices as absolute positions.
     #[inline]
-    pub(super) fn reset(&mut self, max_attempts: usize, input_len: usize) {
-        let needed_chain_size = chain_table_size(input_len);
-
-        self.dictionary.fill(0);
-
-        // Reuse chain table if big enough, otherwise reallocate
-        if self.chain_table.len() >= needed_chain_size {
-            self.chain_table[..needed_chain_size].fill(0);
+    pub(super) fn reset(&mut self, max_attempts: usize, input_len: usize) -> usize {
+        let new_base = self
+            .next_to_update
+            .saturating_add(MAX_DISTANCE_HC + CHAIN_MASK)
+            & !CHAIN_MASK;
+        let base = if new_base.saturating_add(input_len) >= (i32::MAX as usize) - MAX_DISTANCE_HC {
+            self.dictionary.fill(0);
+            MAX_DISTANCE_HC
         } else {
-            self.chain_table = vec![0u16; needed_chain_size].into_boxed_slice();
-        }
-
-        self.next_to_update = 0;
+            new_base
+        };
+        self.next_to_update = base;
         self.max_attempts = max_attempts;
+        base
     }
 
     /// Prepare the table for a new linked block without clearing existing entries.
+    #[cfg(feature = "frame")]
     pub(super) fn prepare_linked_block(&mut self, max_attempts: usize, block_start: usize) {
-        debug_assert_eq!(self.chain_table.len(), MAX_DISTANCE_HC);
         self.next_to_update = block_start;
         self.max_attempts = max_attempts;
     }
@@ -397,22 +349,32 @@ impl HashTableHCU32 {
         self.next_to_update = self.next_to_update.saturating_sub(delta);
     }
 
-    /// Mask for chain table indexing (table size is always power of 2)
-    #[inline]
-    fn chain_mask(&self) -> usize {
-        self.chain_table.len() - 1
-    }
-
-    /// Check if a candidate is within reachable range
-    #[inline]
-    fn in_range(&self, candidate: usize, cur_absolute: usize) -> bool {
-        candidate < cur_absolute && cur_absolute - candidate <= self.chain_mask()
-    }
-
     /// Get the raw chain delta at a position (equivalent to C's DELTANEXTU16)
     #[inline]
     fn chain_delta(&self, pos: usize) -> u16 {
-        self.chain_table[pos & self.chain_mask()]
+        self.chain_table[pos & CHAIN_MASK]
+    }
+
+    /// Seed position `0` once before the main loop when `stream_offset == 0` so
+    /// `find_hash_chain_match` always sees `cur_absolute > 0`.
+    #[inline]
+    pub(super) fn insert_zero(&mut self, input: &[u8]) {
+        let hash = hash_u32(crate::block::compress::get_batch(input, 0));
+        self.chain_table[0] = CHAIN_MASK as u16;
+        self.dictionary[hash] = 0;
+        self.next_to_update = 1;
+    }
+
+    /// Insert `cur_absolute` (> 0) at `hash` and return the previous dictionary entry.
+    /// Since `cur_absolute > previous`, the stored chain delta is guaranteed in `1..=CHAIN_MASK`.
+    #[inline]
+    fn insert_at(&mut self, cur_absolute: usize, hash: usize) -> usize {
+        let previous = self.dictionary[hash] as usize;
+        let delta = (cur_absolute - previous).min(CHAIN_MASK);
+        self.chain_table[cur_absolute & CHAIN_MASK] = delta as u16;
+        self.dictionary[hash] = cur_absolute as u32;
+        self.next_to_update = cur_absolute + 1;
+        previous
     }
 
     /// Insert hashes for all positions up to the given local offset.
@@ -420,18 +382,50 @@ impl HashTableHCU32 {
     #[inline]
     fn insert(&mut self, cur: usize, input: &[u8], stream_offset: usize) {
         let cur_absolute = cur + stream_offset;
-        let chain_mask = self.chain_mask();
-        for absolute_position in self.next_to_update..cur_absolute {
-            let hash = get_hash_at(input, absolute_position - stream_offset);
-            let delta = (absolute_position - self.dictionary[hash] as usize).min(chain_mask);
-            self.chain_table[absolute_position & chain_mask] = delta as u16;
+        if self.next_to_update >= cur_absolute {
+            return;
+        }
+        debug_assert!(self.next_to_update > 0);
+        let start = self.next_to_update - stream_offset;
+        for (absolute_position, bytes) in
+            (self.next_to_update..).zip(input[start..cur + 3].windows(4))
+        {
+            let hash = hash_u32(u32::from_ne_bytes(bytes.try_into().unwrap()));
+            let delta = (absolute_position - self.dictionary[hash] as usize).min(CHAIN_MASK);
+            self.chain_table[absolute_position & CHAIN_MASK] = delta as u16;
             self.dictionary[hash] = absolute_position as u32;
         }
         self.next_to_update = cur_absolute;
     }
 
+    /// Search along a maximal match for a position with a larger chain delta so the
+    /// next chain step skips further back (C's `chainSwap` / `kTrigger` optimization).
+    #[inline]
+    fn find_best_chain_step(&self, candidate: usize, match_length: usize) -> (usize, u16) {
+        const K_TRIGGER: usize = 4;
+        let mut distance_to_next = 1u16;
+        let mut chain_pos = 0usize;
+        let end = match_length - MINMATCH + 1;
+        let mut acceleration = 1usize << K_TRIGGER;
+        let mut pos = 0usize;
+        while pos < end {
+            let candidate_dist = self.chain_delta(candidate + pos);
+            let step = acceleration >> K_TRIGGER;
+            acceleration += 1;
+            if candidate_dist > distance_to_next {
+                distance_to_next = candidate_dist;
+                chain_pos = pos;
+                acceleration = 1 << K_TRIGGER;
+            }
+            pos += step;
+        }
+        (chain_pos, distance_to_next)
+    }
+
     /// Pattern / repeat chain optimization when `chain_delta(candidate) == 1` and
-    /// `chain_pos == 0`. Returns an action for the outer search loop.
+    /// `chain_pos == 0`. Returns `Some(new_candidate)` to jump directly to a new candidate.
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn pattern_chain_action(
         &self,
@@ -440,298 +434,225 @@ impl HashTableHCU32 {
         match_limit: usize,
         cur_absolute: usize,
         stream_offset: usize,
+        lowest_candidate: usize,
         candidate: usize,
-        chain_pos: usize,
-        repeat: &mut u8,
+        pattern: u32,
         source_pattern_length: &mut usize,
         best_len: &mut usize,
         best_offset: &mut u16,
-    ) -> PatternChainAction {
-        if self.chain_delta(candidate) != 1 || chain_pos != 0 {
-            return PatternChainAction::NoAction;
+    ) -> Option<isize> {
+        if pattern.rotate_right(8) != pattern {
+            return None;
+        }
+        if *source_pattern_length == 0 {
+            *source_pattern_length = count_pattern(input, cur + 4, match_limit, pattern) + 4;
         }
 
-        let pattern = crate::block::compress::get_batch(input, cur);
-        if *repeat == 0 {
-            if (pattern & 0xFFFF) == (pattern >> 16) && (pattern & 0xFF) == (pattern >> 24) {
-                *repeat = 1;
-                *source_pattern_length = count_pattern(input, cur + 4, match_limit, pattern) + 4;
-            } else {
-                *repeat = 2;
-            }
-        }
-
-        if *repeat != 1 || candidate <= stream_offset {
-            return PatternChainAction::NoAction;
+        if candidate <= stream_offset {
+            return None;
         }
 
         let match_candidate = candidate - 1;
-        if !self.in_range(match_candidate, cur_absolute) {
-            return PatternChainAction::NoAction;
+        if match_candidate < lowest_candidate {
+            return None;
         }
 
         let match_candidate_relative = match_candidate - stream_offset;
         if crate::block::compress::get_batch(input, match_candidate_relative) != pattern {
-            return PatternChainAction::NoAction;
+            return None;
         }
 
         let forward_pattern_len =
             count_pattern(input, match_candidate_relative + 4, match_limit, pattern) + 4;
-        let back_length = reverse_count_pattern(input, match_candidate_relative, 0, pattern);
+        let back_length = reverse_count_pattern(input, match_candidate_relative, pattern);
         let segment_length = back_length + forward_pattern_len;
 
         if segment_length >= *source_pattern_length && forward_pattern_len <= *source_pattern_length
         {
             let new_ref_abs = match_candidate + forward_pattern_len - *source_pattern_length;
-            if self.in_range(new_ref_abs, cur_absolute) {
-                return PatternChainAction::RetryCandidate(new_ref_abs);
+            if new_ref_abs >= lowest_candidate {
+                return Some(new_ref_abs as isize);
             }
         } else {
             let new_ref_abs = match_candidate - back_length;
-            if self.in_range(new_ref_abs, cur_absolute) {
+            if new_ref_abs >= lowest_candidate {
                 let max_match_length = segment_length.min(*source_pattern_length);
                 if max_match_length > *best_len {
                     *best_len = max_match_length;
                     *best_offset = (cur_absolute - new_ref_abs) as u16;
                 }
-                let dist = self.chain_delta(new_ref_abs) as usize;
-                if dist == 0 || dist > new_ref_abs {
-                    return PatternChainAction::StopSearch;
-                }
-                return PatternChainAction::RetryCandidate(new_ref_abs - dist);
+                let dist = self.chain_delta(new_ref_abs) as isize;
+                return Some(new_ref_abs as isize - dist);
             }
         }
 
-        PatternChainAction::NoAction
+        None
     }
 }
 
-/// Insert `cur` into the hash/chain tables, then search the chain for a match
-/// longer than `min_match_length`. Used by the optimal parser.
+/// Insert positions up to `cur` (and `cur` itself when `INSERT_CUR`), then search the chain
+/// for a match longer than `min_match_length`, extending backward to `start_limit` when
+/// `LOOK_BACK` is true.
 ///
-/// `input` is the full input buffer (prefix + block).
-/// `cur` is the position in `input` to search at.
-/// `match_limit` is the exclusive end position — matches must not extend past this.
-/// `min_match_length` is the minimum match length to beat (current best).
-/// `ext_dict` is the external dictionary for linked-block mode (empty if unused).
-/// `stream_offset` is the logical position of `input[0]` in the stream.
-///
-/// Returns `(match_length, offset)`. Length is 0 if no match beats `min_match_length`.
-/// Offset is `u16` since the LZ4 format limits back-reference distance to 16 bits.
-#[inline]
-pub(super) fn find_longer_hash_chain_match(
-    hash_table: &mut HashTableHCU32,
-    input: &[u8],
-    cur: usize,
-    match_limit: usize,
-    min_match_length: usize,
-    ext_dict: &[u8],
-    stream_offset: usize,
-) -> (u32, u16) {
-    hash_table.insert(cur, input, stream_offset);
-
-    let cur_absolute = cur + stream_offset;
-
-    let mut best_match_length = min_match_length;
-    let mut best_offset: u16 = 0;
-    let mut chain_pos = 0usize;
-
-    let mut repeat = 0u8;
-    let mut source_pattern_length = 0usize;
-
-    let mut candidate = hash_table.dictionary[get_hash_at(input, cur)] as usize;
-
-    for _ in 0..hash_table.max_attempts {
-        if !hash_table.in_range(candidate, cur_absolute) {
-            break;
-        }
-
-        match candidate_source(candidate, stream_offset, ext_dict.len()) {
-            CandidateSource::Input(candidate_relative) => {
-                let match_length = count_buffer_match(
-                    input,
-                    candidate_relative,
-                    cur,
-                    match_limit,
-                    best_match_length,
-                );
-                if match_length > best_match_length {
-                    best_match_length = match_length;
-                    best_offset = (cur_absolute - candidate) as u16;
-                }
-
-                if match_length == best_match_length
-                    && match_length >= MINMATCH
-                    && candidate + best_match_length <= cur_absolute
-                {
-                    const K_TRIGGER: usize = 4;
-                    let mut distance_to_next = 1u16;
-                    let end = best_match_length - MINMATCH + 1;
-                    let mut acceleration = 1usize << K_TRIGGER;
-                    let mut pos = 0usize;
-                    while pos < end {
-                        let candidate_dist = hash_table.chain_delta(candidate + pos);
-                        let step = acceleration >> K_TRIGGER;
-                        acceleration += 1;
-                        if candidate_dist > distance_to_next {
-                            distance_to_next = candidate_dist;
-                            chain_pos = pos;
-                            acceleration = 1 << K_TRIGGER;
-                        }
-                        pos += step;
-                    }
-                    if distance_to_next > 1 {
-                        if (distance_to_next as usize) > candidate {
-                            break;
-                        }
-                        candidate -= distance_to_next as usize;
-                        continue;
-                    }
-                }
-
-                match hash_table.pattern_chain_action(
-                    input,
-                    cur,
-                    match_limit,
-                    cur_absolute,
-                    stream_offset,
-                    candidate,
-                    chain_pos,
-                    &mut repeat,
-                    &mut source_pattern_length,
-                    &mut best_match_length,
-                    &mut best_offset,
-                ) {
-                    PatternChainAction::RetryCandidate(new_abs) => {
-                        candidate = new_abs;
-                        continue;
-                    }
-                    PatternChainAction::StopSearch => break,
-                    PatternChainAction::NoAction => {}
-                }
-            }
-            CandidateSource::ExternalDictionary(candidate_relative) => {
-                let match_length =
-                    try_ext_dict_match(input, cur, match_limit, ext_dict, candidate_relative);
-                if match_length > best_match_length {
-                    best_match_length = match_length;
-                    best_offset = (cur_absolute - candidate) as u16;
-                }
-            }
-            CandidateSource::Unavailable => {}
-        }
-
-        let delta = hash_table.chain_delta(candidate + chain_pos) as usize;
-        if delta == 0 || delta > candidate {
-            break;
-        }
-        candidate -= delta;
-    }
-
-    if best_match_length <= min_match_length {
-        (0, 0)
-    } else {
-        (best_match_length as u32, best_offset)
-    }
-}
-
-/// Insert `cur` into the hash/chain tables, then search the chain for a match
-/// longer than `min_match_length`, extending both forward and backward.
-///
-/// `input` is the full input buffer (prefix + block).
-/// `cur` is the position in `input` to search at.
-/// `start_limit` is the earliest position the match may extend backward to.
-/// `match_limit` is the exclusive end position — matches must not extend past this.
-/// `min_match_length` is the minimum match length to beat (current best).
-/// `ext_dict` is the external dictionary for linked-block mode (empty if unused).
-/// `stream_offset` is the logical position of `input[0]` in the stream.
-///
-/// Returns the best wider match found, or `None` if no match beats `min_match_length`.
-#[inline]
+/// When `OPTIMAL_SEARCH` is true, enables chain-swap (`K_TRIGGER`) and repeat-pattern
+/// skipping (used by levels 10–12).
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn find_wider_hash_chain_match(
+pub(super) fn find_hash_chain_match<
+    const USE_DICT: bool,
+    const INSERT_CUR: bool,
+    const LOOK_BACK: bool,
+    const OPTIMAL_SEARCH: bool,
+>(
     hash_table: &mut HashTableHCU32,
     input: &[u8],
     cur: usize,
     start_limit: usize,
-    match_limit: usize,
     min_match_length: usize,
     ext_dict: &[u8],
     stream_offset: usize,
 ) -> Option<Match> {
-    let mut best_match = Match {
-        start_position: cur as u32,
-        match_length: min_match_length as u32,
-        offset: 0,
-    };
-
-    let cur_absolute = cur + stream_offset;
-    let look_back_length = cur - start_limit;
-
     hash_table.insert(cur, input, stream_offset);
 
-    let mut candidate = hash_table.dictionary[get_hash_at(input, cur)] as usize;
+    let cur_absolute = cur + stream_offset;
+    let cur_batch = crate::block::compress::get_batch(input, cur);
+    let cur_hash = hash_u32(cur_batch);
+    let first_candidate = if INSERT_CUR {
+        hash_table.insert_at(cur_absolute, cur_hash)
+    } else {
+        hash_table.dictionary[cur_hash] as usize
+    };
 
-    for _ in 0..hash_table.max_attempts {
-        if !hash_table.in_range(candidate, cur_absolute) {
-            break;
-        }
+    debug_assert!(USE_DICT || (stream_offset & CHAIN_MASK) == 0);
+    let dict_start = stream_offset - if USE_DICT { ext_dict.len() } else { 0 };
+    let lowest_candidate_abs = dict_start.max(cur_absolute.saturating_sub(CHAIN_MASK));
+    if first_candidate < lowest_candidate_abs || first_candidate >= cur_absolute {
+        return None;
+    }
 
-        match candidate_source(candidate, stream_offset, ext_dict.len()) {
-            CandidateSource::Input(candidate_relative) => {
-                let can_check_tail = best_match.match_length >= MINMATCH as u32
-                    && candidate_relative >= look_back_length;
-                if (!can_check_tail
-                    || end_bytes_match(
-                        input,
-                        candidate_relative - look_back_length,
-                        start_limit,
-                        best_match.match_length as usize,
-                    ))
-                    && read_min_match_equals(input, candidate_relative, cur)
+    let match_limit = input.len() - LAST_LITERALS;
+    // When `!USE_DICT`, `stream_offset` is a multiple of `MAX_DISTANCE_HC`, so tracking
+    // candidates relative to `stream_offset` preserves `chain_table` indices while removing
+    // `stream_offset` and `cur_absolute` from the hot loop.
+    let position_base = if USE_DICT { 0 } else { stream_offset };
+    let cur_pos = cur_absolute - position_base;
+    let prefix_start = stream_offset - position_base;
+    let lowest_candidate = lowest_candidate_abs - position_base;
+    let look_back_length = if LOOK_BACK { cur - start_limit } else { 0 };
+    let lowest_candidate_signed = lowest_candidate as isize;
+    let mut candidate = (first_candidate - position_base) as isize;
+    let mut best_match_length = min_match_length;
+    let mut best_offset: u16 = 0;
+    let mut best_start_position = cur;
+    let mut tail_slice = tail_slice_from(input, min_match_length - 1 - look_back_length, cur);
+    let mut target_tail = read_u16(tail_slice, cur);
+    #[cfg(feature = "safe-encode")]
+    let cur_forward = &input[cur + MINMATCH..match_limit];
+    #[cfg(not(feature = "safe-encode"))]
+    let cur_forward = unsafe { input.get_unchecked(cur + MINMATCH..match_limit) };
+    let mut chain_pos = 0usize;
+    let mut source_pattern_length = 0usize;
+    let mut attempts = hash_table.max_attempts;
+    debug_assert!(attempts > 0);
+
+    'chain: loop {
+        let candidate_pos = candidate as usize;
+
+        candidate = 'step: {
+            if !USE_DICT || candidate_pos >= prefix_start {
+                let candidate_relative = candidate_pos - prefix_start;
+                #[cfg(feature = "safe-encode")]
+                if candidate_relative >= cur {
+                    break 'chain;
+                }
+                if read_u16(tail_slice, candidate_relative) == target_tail
+                    && crate::block::compress::get_batch(input, candidate_relative) == cur_batch
                 {
                     let forward_length = MINMATCH
-                        + count_common_bytes(
-                            input,
-                            candidate_relative + MINMATCH,
-                            cur + MINMATCH,
-                            match_limit,
-                        );
-                    let backward_length =
-                        count_common_bytes_backward(input, candidate_relative, cur, start_limit);
+                        + count_common_bytes_at(cur_forward, input, candidate_relative + MINMATCH);
+                    let backward_length = if LOOK_BACK && look_back_length != 0 {
+                        count_common_bytes_backward(input, candidate_relative, cur, start_limit)
+                    } else {
+                        0
+                    };
                     let match_length = backward_length + forward_length;
 
-                    if match_length as u32 > best_match.match_length {
-                        best_match.match_length = match_length as u32;
-                        best_match.offset = (cur_absolute - candidate) as u16;
-                        best_match.start_position = (cur - backward_length) as u32;
+                    if match_length > best_match_length {
+                        best_match_length = match_length;
+                        tail_slice =
+                            tail_slice_from(input, match_length - 1 - look_back_length, cur);
+                        target_tail = read_u16(tail_slice, cur);
+                        best_offset = (cur_pos - candidate_pos) as u16;
+                        best_start_position = cur - backward_length;
+                    }
+
+                    if OPTIMAL_SEARCH
+                        && match_length == best_match_length
+                        && candidate_pos + best_match_length <= cur_pos
+                    {
+                        let (new_chain_pos, distance_to_next) =
+                            hash_table.find_best_chain_step(candidate_pos, best_match_length);
+                        if distance_to_next > 1 {
+                            chain_pos = new_chain_pos;
+                            break 'step candidate - distance_to_next as isize;
+                        }
                     }
                 }
-            }
-            CandidateSource::ExternalDictionary(candidate_relative) => {
+
+                let delta = hash_table.chain_delta(if OPTIMAL_SEARCH {
+                    candidate_pos + chain_pos
+                } else {
+                    candidate_pos
+                }) as isize;
+                if OPTIMAL_SEARCH && ((delta as usize).wrapping_sub(1) | chain_pos) == 0 {
+                    if let Some(new_pos) = hash_table.pattern_chain_action(
+                        input,
+                        cur,
+                        match_limit,
+                        cur_pos,
+                        prefix_start,
+                        lowest_candidate,
+                        candidate_pos,
+                        cur_batch,
+                        &mut source_pattern_length,
+                        &mut best_match_length,
+                        &mut best_offset,
+                    ) {
+                        tail_slice =
+                            tail_slice_from(input, best_match_length - 1 - look_back_length, cur);
+                        target_tail = read_u16(tail_slice, cur);
+                        break 'step new_pos;
+                    }
+                }
+                candidate - delta
+            } else {
+                let candidate_relative = candidate_pos - (prefix_start - ext_dict.len());
                 let match_length =
                     try_ext_dict_match(input, cur, match_limit, ext_dict, candidate_relative);
-                if match_length as u32 > best_match.match_length {
-                    best_match.match_length = match_length as u32;
-                    best_match.offset = (cur_absolute - candidate) as u16;
-                    best_match.start_position = cur as u32;
+                if match_length > best_match_length {
+                    best_match_length = match_length;
+                    tail_slice = tail_slice_from(input, match_length - 1 - look_back_length, cur);
+                    target_tail = read_u16(tail_slice, cur);
+                    best_offset = (cur_pos - candidate_pos) as u16;
+                    best_start_position = cur;
                 }
+                candidate
+                    - hash_table.chain_delta(if OPTIMAL_SEARCH {
+                        candidate_pos + chain_pos
+                    } else {
+                        candidate_pos
+                    }) as isize
             }
-            CandidateSource::Unavailable => {}
-        }
+        };
 
-        let delta = hash_table.chain_delta(candidate) as usize;
-        if delta == 0 || delta > candidate {
-            break;
+        attempts -= 1;
+        if candidate < lowest_candidate_signed || attempts == 0 {
+            break 'chain;
         }
-        candidate -= delta;
     }
 
-    if best_match.match_length as usize == min_match_length {
-        None
-    } else {
-        Some(best_match)
-    }
+    NonZeroU16::new(best_offset)
+        .map(|offset| Match::new(best_start_position, best_match_length, offset))
 }
 
 #[inline]
@@ -742,34 +663,37 @@ fn encode_match_and_advance(
     literal_start: &mut usize,
     cur: &mut usize,
 ) {
-    found_match.encode_to(input, *literal_start, output);
+    encode_sequence(
+        input,
+        *literal_start,
+        found_match.start() - *literal_start,
+        output,
+        found_match.offset.get(),
+        found_match.length() - MINMATCH,
+    );
     *cur = found_match.end();
     *literal_start = *cur;
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn find_wider_match_before_end(
+#[inline(never)]
+fn find_wider_match_before_end<const USE_DICT: bool>(
     hash_table: &mut HashTableHCU32,
     input: &[u8],
-    base_match: &Match,
+    base_match: Match,
     bytes_before_end: usize,
-    end_pos_check: usize,
-    match_limit: usize,
     ext_dict: &[u8],
     stream_offset: usize,
 ) -> Option<Match> {
-    if base_match.end() > end_pos_check {
+    if base_match.end() > input.len() - MFLIMIT {
         return None;
     }
 
-    find_wider_hash_chain_match(
+    find_hash_chain_match::<USE_DICT, false, true, false>(
         hash_table,
         input,
         base_match.end() - bytes_before_end,
-        base_match.start_position as usize,
-        match_limit,
-        base_match.match_length as usize,
+        base_match.start(),
+        base_match.length(),
         ext_dict,
         stream_offset,
     )
@@ -777,18 +701,18 @@ fn find_wider_match_before_end(
 
 #[inline(always)]
 fn trim_next_match_for_current_overlap(current_match: &Match, next_match: &mut Match) {
-    let start_delta = next_match.start_position - current_match.start_position;
-    if start_delta >= OPTIMAL_MATCH_LENGTH as u32 {
+    let start_delta = next_match.start() - current_match.start();
+    if start_delta >= OPTIMAL_MATCH_LENGTH {
         return;
     }
 
-    let mut capped_length = (current_match.match_length as usize).min(OPTIMAL_MATCH_LENGTH);
-    if current_match.start_position as usize + capped_length > next_match.end() - MINMATCH {
-        capped_length = start_delta as usize + next_match.match_length as usize - MINMATCH;
+    let mut capped_length = current_match.length().min(OPTIMAL_MATCH_LENGTH);
+    if current_match.start() + capped_length > next_match.end() - MINMATCH {
+        capped_length = start_delta + next_match.length() - MINMATCH;
     }
 
-    if capped_length > start_delta as usize {
-        next_match.trim_front(capped_length - start_delta as usize);
+    if capped_length > start_delta {
+        next_match.trim_front(capped_length - start_delta);
     }
 }
 
@@ -806,14 +730,12 @@ enum ResolveAction {
 /// Resolve overlapping matches (`current_match`, `next_match`, and potentially `third_match`).
 /// Encodes sequences to `output` and advances `cur`/`literal_start`.
 #[allow(clippy::too_many_arguments)]
-fn resolve_overlapping_matches(
+fn resolve_overlapping_matches<const USE_DICT: bool>(
     input: &[u8],
     output: &mut impl Sink,
     hash_table: &mut HashTableHCU32,
     ext_dict: &[u8],
     stream_offset: usize,
-    end_pos_check: usize,
-    match_limit: usize,
     current_match: &mut Match,
     next_match: &mut Match,
     cur: &mut usize,
@@ -822,36 +744,29 @@ fn resolve_overlapping_matches(
     loop {
         trim_next_match_for_current_overlap(current_match, next_match);
 
-        let Some(third_match) = find_wider_match_before_end(
+        let Some(third_match) = find_wider_match_before_end::<USE_DICT>(
             hash_table,
             input,
-            next_match,
+            *next_match,
             3,
-            end_pos_check,
-            match_limit,
             ext_dict,
             stream_offset,
         ) else {
-            if (next_match.start_position as usize) < current_match.end() {
-                current_match.match_length =
-                    next_match.start_position - current_match.start_position;
+            if next_match.start() < current_match.end() {
+                current_match.set_length(next_match.start() - current_match.start());
             }
             encode_match_and_advance(input, output, current_match, literal_start, cur);
             encode_match_and_advance(input, output, next_match, literal_start, cur);
             return ResolveAction::Done;
         };
 
-        let third_match_starts_near_current_end =
-            (third_match.start_position as usize) < current_match.end() + 3;
+        let third_match_starts_near_current_end = third_match.start() < current_match.end() + 3;
 
         // third_match starts right after current_match — encode current_match, then continue.
-        if third_match_starts_near_current_end
-            && third_match.start_position as usize >= current_match.end()
-        {
-            if (next_match.start_position as usize) < current_match.end() {
-                let overlap = current_match.end() - next_match.start_position as usize;
-                next_match.trim_front(overlap);
-                if (next_match.match_length as usize) < MINMATCH {
+        if third_match_starts_near_current_end && third_match.start() >= current_match.end() {
+            if next_match.start() < current_match.end() {
+                next_match.trim_front(current_match.end() - next_match.start());
+                if next_match.length() < MINMATCH {
                     *next_match = third_match;
                 }
             }
@@ -869,22 +784,16 @@ fn resolve_overlapping_matches(
         }
 
         // Resolve overlap between current_match and next_match.
-        if (next_match.start_position as usize) < current_match.end() {
-            if (next_match.start_position - current_match.start_position) < MATCH_LENGTH_MASK as u32
-            {
-                if current_match.match_length as usize > OPTIMAL_MATCH_LENGTH {
-                    current_match.match_length = OPTIMAL_MATCH_LENGTH as u32;
+        if next_match.start() < current_match.end() {
+            if next_match.start() - current_match.start() < MATCH_LENGTH_MASK {
+                let mut trimmed = current_match.length().min(OPTIMAL_MATCH_LENGTH);
+                if current_match.start() + trimmed > next_match.end() - MINMATCH {
+                    trimmed = next_match.end() - current_match.start() - MINMATCH;
                 }
-                if current_match.end() > next_match.end() - MINMATCH {
-                    current_match.match_length = (next_match.end()
-                        - current_match.start_position as usize
-                        - MINMATCH) as u32;
-                }
-                let overlap = current_match.end() - next_match.start_position as usize;
-                next_match.trim_front(overlap);
+                current_match.set_length(trimmed);
+                next_match.trim_front(current_match.end() - next_match.start());
             } else {
-                current_match.match_length =
-                    next_match.start_position - current_match.start_position;
+                current_match.set_length(next_match.start() - current_match.start());
             }
         }
 
@@ -898,7 +807,8 @@ fn resolve_overlapping_matches(
 /// Internal high-compression implementation for the hash-chain strategy.
 /// `input_pos` is where the current block starts (positions before it are prefix).
 /// `ext_dict` and `stream_offset` support linked block mode.
-pub(super) fn compress_hash_chain_internal(
+#[inline(never)]
+pub(super) fn compress_hash_chain_internal<const USE_DICT: bool>(
     input: &[u8],
     input_pos: usize,
     output: &mut impl Sink,
@@ -907,7 +817,7 @@ pub(super) fn compress_hash_chain_internal(
     stream_offset: usize,
 ) -> Result<usize, CompressError> {
     let output_start_pos = output.pos();
-    if input.len() - input_pos < LZ4_MIN_LENGTH {
+    if input.len() < input_pos.saturating_add(LZ4_MIN_LENGTH) {
         handle_last_literals(output, &input[input_pos..]);
         return Ok(output.pos() - output_start_pos);
     }
@@ -915,24 +825,22 @@ pub(super) fn compress_hash_chain_internal(
     let input_end = input.len();
     // Inclusive max main-loop cursor: at least `MFLIMIT` bytes from cursor to `input_end`.
     let end_pos_check = input_end - MFLIMIT;
-    // Do not extend matches into the last `LAST_LITERALS` bytes (they are literals).
-    let match_limit = input_end - LAST_LITERALS;
 
     // Match C's LZ4HC main loop: start at block start and scan through `mflimit` inclusive.
     let mut cur = input_pos;
     let mut literal_start = input_pos;
-    let mut previous_match;
-    let mut current_match;
-    let mut next_match;
+    if cur == 0 && stream_offset == 0 {
+        hash_table.insert_zero(input);
+        cur = 1;
+    }
 
     while cur <= end_pos_check {
-        let Some(found_match) = find_wider_hash_chain_match(
+        let Some(mut current_match) = find_hash_chain_match::<USE_DICT, true, false, false>(
             hash_table,
             input,
             cur,
             cur,
-            match_limit,
-            0,
+            MINMATCH - 1,
             ext_dict,
             stream_offset,
         ) else {
@@ -940,20 +848,17 @@ pub(super) fn compress_hash_chain_internal(
             continue;
         };
 
-        current_match = found_match;
-        previous_match = current_match;
+        let mut previous_match = current_match;
 
         // Lazy match evaluation: start from current_match and keep looking slightly ahead.
         loop {
-            debug_assert!(current_match.start_position as usize >= literal_start);
+            debug_assert!(current_match.start() >= literal_start);
 
-            let Some(found_match) = find_wider_match_before_end(
+            let Some(mut next_match) = find_wider_match_before_end::<USE_DICT>(
                 hash_table,
                 input,
-                &current_match,
+                current_match,
                 2,
-                end_pos_check,
-                match_limit,
                 ext_dict,
                 stream_offset,
             ) else {
@@ -967,29 +872,24 @@ pub(super) fn compress_hash_chain_internal(
                 break;
             };
 
-            next_match = found_match;
-
-            let overlaps_previous = previous_match.start_position < current_match.start_position
-                && (next_match.start_position as usize)
-                    < current_match.start_position as usize + previous_match.match_length as usize;
+            let overlaps_previous = previous_match.start() < current_match.start()
+                && next_match.start() < current_match.start() + previous_match.length();
             if overlaps_previous {
                 current_match = previous_match;
             }
-            debug_assert!(next_match.start_position >= current_match.start_position);
+            debug_assert!(next_match.start() >= current_match.start());
 
-            if next_match.start_position - current_match.start_position < 3 {
+            if next_match.start() - current_match.start() < 3 {
                 current_match = next_match;
                 continue;
             }
 
-            match resolve_overlapping_matches(
+            match resolve_overlapping_matches::<USE_DICT>(
                 input,
                 output,
                 hash_table,
                 ext_dict,
                 stream_offset,
-                end_pos_check,
-                match_limit,
                 &mut current_match,
                 &mut next_match,
                 &mut cur,

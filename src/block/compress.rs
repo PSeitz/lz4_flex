@@ -39,7 +39,7 @@ pub(super) fn get_batch(input: &[u8], n: usize) -> u32 {
 #[inline]
 #[cfg(feature = "safe-encode")]
 pub(super) fn get_batch(input: &[u8], n: usize) -> u32 {
-    u32::from_ne_bytes(input[n..n + 4].try_into().unwrap())
+    u32::from_ne_bytes(input[n..][..4].try_into().unwrap())
 }
 
 /// Read an usize sized "batch" from some position.
@@ -57,7 +57,7 @@ pub(super) fn get_batch_arch(input: &[u8], n: usize) -> usize {
 #[cfg(feature = "safe-encode")]
 pub(super) fn get_batch_arch(input: &[u8], n: usize) -> usize {
     const USIZE_SIZE: usize = core::mem::size_of::<usize>();
-    let arr: &[u8; USIZE_SIZE] = input[n..n + USIZE_SIZE].try_into().unwrap();
+    let arr: &[u8; USIZE_SIZE] = input[n..][..USIZE_SIZE].try_into().unwrap();
     usize::from_ne_bytes(*arr)
 }
 
@@ -95,6 +95,58 @@ fn token_from_literal_and_match_length(lit_len: usize, duplicate_length: usize) 
     token
 }
 
+/// Count leading equal bytes in two slices of equal length.
+#[inline]
+pub(crate) fn count_common_bytes(a: &[u8], b: &[u8]) -> usize {
+    debug_assert_eq!(a.len(), b.len());
+    const STEP_SIZE: usize = core::mem::size_of::<usize>();
+    let mut num = 0;
+
+    #[cold]
+    fn count_same_bytes_tail(a: &[u8], b: &[u8]) -> usize {
+        a.iter().zip(b).take_while(|(x, y)| x == y).count()
+    }
+
+    #[cfg(feature = "safe-encode")]
+    {
+        for (block1, block2) in a.chunks_exact(STEP_SIZE).zip(b.chunks_exact(STEP_SIZE)) {
+            let diff = usize::from_ne_bytes(block1.try_into().unwrap())
+                ^ usize::from_ne_bytes(block2.try_into().unwrap());
+            if diff != 0 {
+                return num + (diff.to_le().trailing_zeros() / 8) as usize;
+            }
+            num += STEP_SIZE;
+        }
+        num + count_same_bytes_tail(&a[num..], &b[num..])
+    }
+
+    #[cfg(not(feature = "safe-encode"))]
+    unsafe {
+        let len = a.len();
+        let pa = a.as_ptr();
+        let pb = b.as_ptr();
+
+        while num + STEP_SIZE <= len {
+            let diff = read_usize_ptr(pa.add(num)) ^ read_usize_ptr(pb.add(num));
+            if diff != 0 {
+                return num + (diff.to_le().trailing_zeros() / 8) as usize;
+            }
+            num += STEP_SIZE;
+        }
+        num + count_same_bytes_tail(a.get_unchecked(num..), b.get_unchecked(num..))
+    }
+}
+
+/// Count leading equal bytes between `cur_slice` and `source[candidate..candidate + cur_slice.len()]`.
+#[inline]
+pub(crate) fn count_common_bytes_at(cur_slice: &[u8], source: &[u8], candidate: usize) -> usize {
+    #[cfg(feature = "safe-encode")]
+    let cand_slice = &source[candidate..][..cur_slice.len()];
+    #[cfg(not(feature = "safe-encode"))]
+    let cand_slice = unsafe { source.get_unchecked(candidate..candidate + cur_slice.len()) };
+    count_common_bytes(cur_slice, cand_slice)
+}
+
 /// Counts the number of same bytes in two byte streams.
 /// `input` is the complete input
 /// `cur` is the current position in the input. it will be incremented by the number of matched
@@ -102,7 +154,6 @@ fn token_from_literal_and_match_length(lit_len: usize, duplicate_length: usize) 
 /// `candidate` is the candidate position in `source`
 /// `match_limit` is the absolute position in `input` beyond which we must not read
 #[inline]
-#[cfg(feature = "safe-encode")]
 pub(crate) fn count_same_bytes(
     input: &[u8],
     cur: &mut usize,
@@ -110,120 +161,14 @@ pub(crate) fn count_same_bytes(
     candidate: usize,
     match_limit: usize,
 ) -> usize {
-    const USIZE_SIZE: usize = core::mem::size_of::<usize>();
-    let cur_slice = &input[*cur..match_limit];
-    let cand_slice = &source[candidate..];
-
-    let mut num = 0;
-    for (block1, block2) in cur_slice
-        .chunks_exact(USIZE_SIZE)
-        .zip(cand_slice.chunks_exact(USIZE_SIZE))
-    {
-        let input_block = usize::from_ne_bytes(block1.try_into().unwrap());
-        let match_block = usize::from_ne_bytes(block2.try_into().unwrap());
-
-        if input_block == match_block {
-            num += USIZE_SIZE;
-        } else {
-            let diff = input_block ^ match_block;
-            num += (diff.to_le().trailing_zeros() / 8) as usize;
-            *cur += num;
-            return num;
-        }
-    }
-
-    // If we're here we may have 1 to 7 bytes left to check close to the end of input
-    // or source slices. Since this is rare occurrence we mark it cold to get better
-    // ~5% better performance.
-    #[cold]
-    fn count_same_bytes_tail(a: &[u8], b: &[u8], offset: usize) -> usize {
-        a.iter()
-            .zip(b)
-            .skip(offset)
-            .take_while(|(a, b)| a == b)
-            .count()
-    }
-    num += count_same_bytes_tail(cur_slice, cand_slice, num);
-
+    let len = (match_limit - *cur).min(source.len() - candidate);
+    #[cfg(feature = "safe-encode")]
+    let cur_slice = &input[*cur..][..len];
+    #[cfg(not(feature = "safe-encode"))]
+    let cur_slice = unsafe { input.get_unchecked(*cur..*cur + len) };
+    let num = count_common_bytes_at(cur_slice, source, candidate);
     *cur += num;
     num
-}
-
-/// Counts the number of same bytes in two byte streams.
-/// `input` is the complete input
-/// `cur` is the current position in the input. it will be incremented by the number of matched
-/// bytes `source` either the same as input OR an external slice
-/// `candidate` is the candidate position in `source`
-/// `match_limit` is the absolute position in `input` beyond which we must not read
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-pub(crate) fn count_same_bytes(
-    input: &[u8],
-    cur: &mut usize,
-    source: &[u8],
-    candidate: usize,
-    match_limit: usize,
-) -> usize {
-    let max_input_match = match_limit - *cur;
-    let max_candidate_match = source.len() - candidate;
-    // Considering both limits calc how far we may match in input.
-    let input_end = *cur + max_input_match.min(max_candidate_match);
-
-    let start = *cur;
-    let mut source_ptr = unsafe { source.as_ptr().add(candidate) };
-
-    // compare 4/8 bytes blocks depending on the arch
-    const STEP_SIZE: usize = core::mem::size_of::<usize>();
-    while *cur + STEP_SIZE <= input_end {
-        let diff = read_usize_ptr(unsafe { input.as_ptr().add(*cur) }) ^ read_usize_ptr(source_ptr);
-
-        if diff == 0 {
-            *cur += STEP_SIZE;
-            unsafe {
-                source_ptr = source_ptr.add(STEP_SIZE);
-            }
-        } else {
-            *cur += (diff.to_le().trailing_zeros() / 8) as usize;
-            return *cur - start;
-        }
-    }
-
-    // compare 4 bytes block
-    #[cfg(target_pointer_width = "64")]
-    {
-        if input_end - *cur >= 4 {
-            let diff = read_u32_ptr(unsafe { input.as_ptr().add(*cur) }) ^ read_u32_ptr(source_ptr);
-
-            if diff == 0 {
-                *cur += 4;
-                unsafe {
-                    source_ptr = source_ptr.add(4);
-                }
-            } else {
-                *cur += (diff.to_le().trailing_zeros() / 8) as usize;
-                return *cur - start;
-            }
-        }
-    }
-
-    // compare 2 bytes block
-
-    if input_end - *cur >= 2
-        && unsafe { read_u16_ptr(input.as_ptr().add(*cur)) == read_u16_ptr(source_ptr) }
-    {
-        *cur += 2;
-        unsafe {
-            source_ptr = source_ptr.add(2);
-        }
-    }
-
-    if *cur < input_end
-        && unsafe { input.as_ptr().add(*cur).read() } == unsafe { source_ptr.read() }
-    {
-        *cur += 1;
-    }
-
-    *cur - start
 }
 
 /// Write an integer to the output.
@@ -799,16 +744,6 @@ pub fn compress_into_with_table(
             compress_internal::<_, false, _>(input, 0, &mut SliceSink::new(output, 0), dict, b"", 0)
         }
     }
-}
-
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-fn read_u16_ptr(input: *const u8) -> u16 {
-    let mut num: u16 = 0;
-    unsafe {
-        core::ptr::copy_nonoverlapping(input, &mut num as *mut u16 as *mut u8, 2);
-    }
-    num
 }
 
 #[inline]

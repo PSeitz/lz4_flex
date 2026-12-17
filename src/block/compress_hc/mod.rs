@@ -14,6 +14,7 @@ use crate::sink::PtrSink;
 use crate::sink::Sink;
 #[cfg(feature = "safe-encode")]
 use crate::sink::SliceSink;
+use alloc::boxed::Box;
 #[allow(unused_imports)]
 use alloc::vec;
 use alloc::vec::Vec;
@@ -25,7 +26,7 @@ mod tests;
 mod two_hashtables;
 
 use hash_chain::{compress_hash_chain_internal, HashTableHCU32};
-use optimal::compress_opt_internal;
+use optimal::{alloc_optimal_states, compress_opt_internal, OptimalStateBuffer};
 use two_hashtables::{compress_two_hash_tables_internal, TwoHashTables};
 
 const MAX_DISTANCE_HC: usize = 1 << 16;
@@ -90,10 +91,12 @@ const fn strategy_for_level(level: u8) -> Strategy {
 /// }
 /// ```
 pub struct CompressTableHC {
-    inner: Option<CompressTableHCInner>,
+    inner: CompressTableHCInner,
+    optimal_states: Option<Box<OptimalStateBuffer>>,
 }
 
 enum CompressTableHCInner {
+    Empty,
     TwoHashTables(TwoHashTables),
     HC(HashTableHCU32),
 }
@@ -107,62 +110,78 @@ impl Default for CompressTableHC {
 impl CompressTableHC {
     /// Create a new table. The internal variant is lazily chosen on first use.
     pub fn new() -> Self {
-        CompressTableHC { inner: None }
+        CompressTableHC {
+            inner: CompressTableHCInner::Empty,
+            optimal_states: None,
+        }
     }
 
-    fn two_hash_tables(&mut self) -> &mut TwoHashTables {
-        if !matches!(self.inner, Some(CompressTableHCInner::TwoHashTables(_))) {
-            self.inner = Some(CompressTableHCInner::TwoHashTables(TwoHashTables::new()));
+    fn two_hash_tables(
+        &mut self,
+        input_len: usize,
+        stream_offset: usize,
+        linked: bool,
+    ) -> (&mut TwoHashTables, usize) {
+        if !matches!(self.inner, CompressTableHCInner::TwoHashTables(_)) {
+            self.inner = CompressTableHCInner::TwoHashTables(TwoHashTables::new());
         }
-        let Some(CompressTableHCInner::TwoHashTables(two_hash_tables)) = self.inner.as_mut() else {
+        let CompressTableHCInner::TwoHashTables(two_hash_tables) = &mut self.inner else {
             unreachable!()
         };
-        two_hash_tables
+        let effective_offset = if linked {
+            stream_offset
+        } else {
+            two_hash_tables.reset(input_len)
+        };
+        (two_hash_tables, effective_offset)
     }
 
     fn hc(
         &mut self,
         max_attempts: usize,
         input_len: usize,
-        block_start: usize,
-        linked: bool,
-    ) -> &mut HashTableHCU32 {
-        if let Some(CompressTableHCInner::HC(hash_table)) = &mut self.inner {
-            if linked {
-                hash_table.prepare_linked_block(max_attempts, block_start);
-            } else {
-                hash_table.reset(max_attempts, input_len);
-            }
-        } else {
-            let size = if linked { MAX_DISTANCE_HC } else { input_len };
-            let mut hash_table = HashTableHCU32::new(max_attempts, size);
-            if linked {
-                hash_table.prepare_linked_block(max_attempts, block_start);
-            }
-            self.inner = Some(CompressTableHCInner::HC(hash_table));
+        #[allow(unused_variables)] input_pos: usize,
+        #[allow(unused_variables)] stream_offset: usize,
+        #[allow(unused_variables)] linked: bool,
+    ) -> (
+        &mut HashTableHCU32,
+        &mut Option<Box<OptimalStateBuffer>>,
+        usize,
+    ) {
+        if !matches!(self.inner, CompressTableHCInner::HC(_)) {
+            self.inner = CompressTableHCInner::HC(HashTableHCU32::new());
         }
-        let Some(CompressTableHCInner::HC(hash_table)) = self.inner.as_mut() else {
+        let CompressTableHCInner::HC(hash_table) = &mut self.inner else {
             unreachable!()
         };
-        hash_table
+        #[cfg(feature = "frame")]
+        let effective_offset = if linked {
+            hash_table.prepare_linked_block(max_attempts, input_pos + stream_offset);
+            stream_offset
+        } else {
+            hash_table.reset(max_attempts, input_len)
+        };
+        #[cfg(not(feature = "frame"))]
+        let effective_offset = hash_table.reset(max_attempts, input_len);
+        (hash_table, &mut self.optimal_states, effective_offset)
     }
 
     /// Subtract `delta` from all stored positions to prevent overflow.
     #[cfg(feature = "frame")]
     pub(crate) fn reposition(&mut self, delta: usize) {
         match &mut self.inner {
-            Some(CompressTableHCInner::HC(hash_table)) => hash_table.reposition(delta),
-            Some(CompressTableHCInner::TwoHashTables(two_hash_tables)) => {
+            CompressTableHCInner::HC(hash_table) => hash_table.reposition(delta),
+            CompressTableHCInner::TwoHashTables(two_hash_tables) => {
                 two_hash_tables.reposition(delta)
             }
-            None => {}
+            CompressTableHCInner::Empty => {}
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn compress_hc_internal(
+fn compress_hc_dispatch<const USE_DICT: bool>(
     input: &[u8],
     input_pos: usize,
     output: &mut impl Sink,
@@ -174,36 +193,27 @@ fn compress_hc_internal(
 ) -> Result<usize, CompressError> {
     match strategy_for_level(level) {
         Strategy::TwoHashTables => {
-            let two_hash_tables = table.two_hash_tables();
-            if ext_dict.is_empty() {
-                compress_two_hash_tables_internal::<false>(
-                    input,
-                    input_pos,
-                    output,
-                    two_hash_tables,
-                    ext_dict,
-                    stream_offset,
-                )
-            } else {
-                compress_two_hash_tables_internal::<true>(
-                    input,
-                    input_pos,
-                    output,
-                    two_hash_tables,
-                    ext_dict,
-                    stream_offset,
-                )
-            }
+            let (two_hash_tables, effective_offset) =
+                table.two_hash_tables(input.len(), stream_offset, linked);
+            compress_two_hash_tables_internal::<USE_DICT>(
+                input,
+                input_pos,
+                output,
+                two_hash_tables,
+                ext_dict,
+                effective_offset,
+            )
         }
         Strategy::HashChain { max_attempts } => {
-            let hash_table = table.hc(max_attempts, input.len(), input_pos + stream_offset, linked);
-            compress_hash_chain_internal(
+            let (hash_table, _, effective_offset) =
+                table.hc(max_attempts, input.len(), input_pos, stream_offset, linked);
+            compress_hash_chain_internal::<USE_DICT>(
                 input,
                 input_pos,
                 output,
                 hash_table,
                 ext_dict,
-                stream_offset,
+                effective_offset,
             )
         }
         Strategy::Optimal {
@@ -211,16 +221,19 @@ fn compress_hc_internal(
             sufficient_match_len,
             full_optimal_update,
         } => {
-            let hash_table = table.hc(max_attempts, input.len(), input_pos + stream_offset, linked);
-            compress_opt_internal(
+            let (hash_table, optimal_states, effective_offset) =
+                table.hc(max_attempts, input.len(), input_pos, stream_offset, linked);
+            let optimal_states = optimal_states.get_or_insert_with(alloc_optimal_states);
+            compress_opt_internal::<USE_DICT>(
                 input,
                 input_pos,
                 output,
                 sufficient_match_len,
                 full_optimal_update,
                 hash_table,
+                optimal_states,
                 ext_dict,
-                stream_offset,
+                effective_offset,
             )
         }
     }
@@ -276,7 +289,7 @@ pub fn compress_hc_with_table(
     level: u8,
     table: &mut CompressTableHC,
 ) -> Result<usize, CompressError> {
-    compress_hc_internal(input, 0, output, level, table, &[], 0, false)
+    compress_hc_dispatch::<false>(input, 0, output, level, table, &[], 0, false)
 }
 
 /// Compress with HC using linked-block mode. Called by the frame encoder.
@@ -291,16 +304,29 @@ pub(crate) fn compress_hc_linked(
     ext_dict: &[u8],
     stream_offset: usize,
 ) -> Result<usize, CompressError> {
-    compress_hc_internal(
-        input,
-        input_pos,
-        output,
-        level,
-        table,
-        ext_dict,
-        stream_offset,
-        true,
-    )
+    if ext_dict.is_empty() && (stream_offset & (MAX_DISTANCE_HC - 1)) == 0 {
+        compress_hc_dispatch::<false>(
+            input,
+            input_pos,
+            output,
+            level,
+            table,
+            ext_dict,
+            stream_offset,
+            true,
+        )
+    } else {
+        compress_hc_dispatch::<true>(
+            input,
+            input_pos,
+            output,
+            level,
+            table,
+            ext_dict,
+            stream_offset,
+            true,
+        )
+    }
 }
 
 /// Compress input data using the LZ4 high compression algorithm, returning a Vec.
