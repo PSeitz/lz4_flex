@@ -11,10 +11,7 @@ use super::header::{
     MAX_FRAME_INFO_SIZE, MIN_FRAME_INFO_SIZE,
 };
 use super::Error;
-use crate::{
-    block::WINDOW_SIZE,
-    sink::{vec_sink_for_decompression, SliceSink},
-};
+use crate::block::WINDOW_SIZE;
 
 /// A reader for decompressing the LZ4 frame format
 ///
@@ -287,20 +284,18 @@ impl<R: io::Read> FrameDecoder<R> {
                     debug_assert!(head.len() - self.dst_start >= max_block_size);
                     crate::block::decompress::decompress_internal::<true>(
                         &self.src[..len],
-                        &mut SliceSink::new(head, self.dst_start),
+                        head,
+                        self.dst_start,
                         ext_dict,
                     )
                 } else {
                     // Independent blocks OR linked blocks with only prefix data
                     debug_assert!(self.dst.capacity() - self.dst_start >= max_block_size);
+                    self.dst.resize(self.dst_start + max_block_size, 0);
                     crate::block::decompress::decompress_internal::<false>(
                         &self.src[..len],
-                        &mut vec_sink_for_decompression(
-                            &mut self.dst,
-                            0,
-                            self.dst_start,
-                            self.dst_start + max_block_size,
-                        ),
+                        &mut self.dst,
+                        self.dst_start,
                         b"",
                     )
                 }

@@ -2,8 +2,6 @@
 
 use crate::block::DecompressError;
 use crate::block::MINMATCH;
-use crate::sink::Sink;
-use crate::sink::SliceSink;
 
 #[cfg(feature = "alloc")]
 #[allow(unused_imports)]
@@ -77,30 +75,18 @@ fn copy_overlapping(output: &mut [u8], pos: usize, start: usize, match_length: u
     }
 }
 
-/// Decompress all bytes of `input` into `output`.
+/// Decompress all bytes of `input` into `output`, starting at `initial_output_pos`.
 ///
 /// Returns the number of bytes written (decompressed) into `output`.
 #[inline]
 pub(crate) fn decompress_internal<const USE_DICT: bool>(
-    input: &[u8],
-    output: &mut SliceSink<'_>,
-    ext_dict: &[u8],
-) -> Result<usize, DecompressError> {
-    // Unpack SliceSink once so output_pos stays in a register.
-    let initial_output_pos = output.pos();
-    let end_pos =
-        decompress_slice::<USE_DICT>(input, output.as_mut_slice(), initial_output_pos, ext_dict)?;
-    output.set_pos(end_pos);
-    Ok(end_pos - initial_output_pos)
-}
-
-#[inline]
-fn decompress_slice<const USE_DICT: bool>(
     mut input: &[u8],
     output: &mut [u8],
-    mut output_pos: usize,
+    initial_output_pos: usize,
     ext_dict: &[u8],
 ) -> Result<usize, DecompressError> {
+    assert!(initial_output_pos <= output.len());
+    let mut output_pos = initial_output_pos;
     const SAFE_INPUT_MARGIN: usize = 16 /* literal copy */ + 2 /* u16 match offset */;
     let mut safe_output_margin = 16 /* literal copy */ + 18 /* match copy */;
     if USE_DICT {
@@ -268,7 +254,7 @@ fn decompress_slice<const USE_DICT: bool>(
         duplicate_slice(output, output_pos, offset, match_length)?;
         output_pos += match_length;
     }
-    Ok(output_pos)
+    Ok(output_pos - initial_output_pos)
 }
 
 #[inline]
@@ -365,7 +351,7 @@ fn duplicate_slice(
 /// `output` should be preallocated with a size of of the uncompressed data.
 #[inline]
 pub fn decompress_into(input: &[u8], output: &mut [u8]) -> Result<usize, DecompressError> {
-    decompress_internal::<false>(input, &mut SliceSink::new(output, 0), b"")
+    decompress_internal::<false>(input, output, 0, b"")
 }
 
 /// Decompress all bytes of `input` into `output`.
@@ -377,7 +363,7 @@ pub fn decompress_into_with_dict(
     output: &mut [u8],
     ext_dict: &[u8],
 ) -> Result<usize, DecompressError> {
-    decompress_internal::<true>(input, &mut SliceSink::new(output, 0), ext_dict)
+    decompress_internal::<true>(input, output, 0, ext_dict)
 }
 
 /// Decompress all bytes of `input` into a new vec. The first 4 bytes are the uncompressed size in
@@ -401,8 +387,7 @@ pub fn decompress_size_prepended(input: &[u8]) -> Result<Vec<u8>, DecompressErro
 #[inline]
 pub fn decompress(input: &[u8], min_uncompressed_size: usize) -> Result<Vec<u8>, DecompressError> {
     let mut decompressed: Vec<u8> = vec![0; min_uncompressed_size];
-    let decomp_len =
-        decompress_internal::<false>(input, &mut SliceSink::new(&mut decompressed, 0), b"")?;
+    let decomp_len = decompress_internal::<false>(input, &mut decompressed, 0, b"")?;
     decompressed.truncate(decomp_len);
     Ok(decompressed)
 }
@@ -435,8 +420,7 @@ pub fn decompress_with_dict(
     ext_dict: &[u8],
 ) -> Result<Vec<u8>, DecompressError> {
     let mut decompressed: Vec<u8> = vec![0; min_uncompressed_size];
-    let decomp_len =
-        decompress_internal::<true>(input, &mut SliceSink::new(&mut decompressed, 0), ext_dict)?;
+    let decomp_len = decompress_internal::<true>(input, &mut decompressed, 0, ext_dict)?;
     decompressed.truncate(decomp_len);
     Ok(decompressed)
 }

@@ -21,23 +21,6 @@ pub(crate) fn vec_sink_for_compression(
     }
 }
 
-/// Returns a `SliceSink` appropriate for outputting up to `required_capacity`
-/// bytes at `vec[offset..offset+required_capacity]`, pre-filling the vec with zeroes if necessary.
-/// The argument `pos` defines the initial output position in the Sink.
-#[cfg(feature = "frame")]
-#[inline]
-pub(crate) fn vec_sink_for_decompression(
-    vec: &mut Vec<u8>,
-    offset: usize,
-    pos: usize,
-    required_capacity: usize,
-) -> SliceSink<'_> {
-    {
-        vec.resize(offset + required_capacity, 0);
-        SliceSink::new(&mut vec[offset..], pos)
-    }
-}
-
 pub(crate) trait Sink {
     /// Returns a raw ptr to the first unfilled byte of the Sink. Analogous to `[pos..].as_ptr()`.
     #[cfg(not(feature = "safe-encode"))]
@@ -91,17 +74,6 @@ impl<'a> SliceSink<'a> {
         let _ = &mut output[..pos]; // bounds check pos
         SliceSink { output, pos }
     }
-
-    #[inline]
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.output
-    }
-
-    #[inline]
-    pub(crate) fn set_pos(&mut self, new_pos: usize) {
-        debug_assert!(new_pos <= self.output.len());
-        self.pos = new_pos;
-    }
 }
 
 impl Sink for SliceSink<'_> {
@@ -138,7 +110,8 @@ impl Sink for SliceSink<'_> {
     #[cfg(not(feature = "safe-encode"))]
     #[inline]
     unsafe fn set_pos(&mut self, new_pos: usize) {
-        SliceSink::set_pos(self, new_pos);
+        debug_assert!(new_pos <= self.capacity());
+        self.pos = new_pos;
     }
 
     /// Extends the Sink with `data`.
