@@ -773,6 +773,32 @@ mod frame {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    fn linked_block_larger_than_block_size() {
+        // Three 64KB blocks take the decoder's output past `max_block_size + WINDOW_SIZE`, so the
+        // next block is decoded with the last 64KB as an external dictionary.
+        let mut frame_info = lz4_flex::frame::FrameInfo::new();
+        frame_info.block_mode = BlockMode::Linked;
+        frame_info.block_size = BlockSize::Max64KB;
+        let frame = lz4_flex_frame_compress_with(frame_info, &vec![0u8; 3 * 64 * 1024]).unwrap();
+
+        // Replace the EndMark with a block that decodes to twice the frame's block size.
+        let oversized = lz4_flex::block::compress(&vec![9u8; 128 * 1024]);
+        assert_lt!(oversized.len(), 64 * 1024);
+        let mut compressed = frame[..frame.len() - 4].to_vec();
+        compressed.extend_from_slice(&(oversized.len() as u32).to_le_bytes());
+        compressed.extend_from_slice(&oversized);
+        compressed.extend_from_slice(&0u32.to_le_bytes());
+
+        match lz4_flex_frame_decompress(&compressed) {
+            Err(lz4_flex::frame::Error::DecompressionError(
+                lz4_flex::block::DecompressError::OutputTooSmall { actual, .. },
+            )) => assert_eq!(actual, 64 * 1024),
+            r => panic!("{:?}", r),
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn legacy_frame() {
         const DECOMPRESSION10MB_LEGACY: &[u8] = include_bytes!("../benches/dickens.lz4");
         let uncompressed = lz4_flex_frame_decompress(DECOMPRESSION10MB_LEGACY).unwrap();
