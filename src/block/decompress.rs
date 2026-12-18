@@ -90,7 +90,7 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
     let initial_output_pos = output.pos();
     let end_pos =
         decompress_slice::<USE_DICT>(input, output.as_mut_slice(), initial_output_pos, ext_dict)?;
-    output.set_pos_safe(end_pos);
+    output.set_pos(end_pos);
     Ok(end_pos - initial_output_pos)
 }
 

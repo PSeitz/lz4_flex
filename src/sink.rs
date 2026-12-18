@@ -102,7 +102,7 @@ impl<'a> SliceSink<'a> {
     }
 
     #[inline]
-    pub(crate) fn set_pos_safe(&mut self, new_pos: usize) {
+    pub(crate) fn set_pos(&mut self, new_pos: usize) {
         debug_assert!(new_pos <= self.output.len());
         self.pos = new_pos;
     }
@@ -142,8 +142,7 @@ impl Sink for SliceSink<'_> {
     #[cfg(not(feature = "safe-encode"))]
     #[inline]
     unsafe fn set_pos(&mut self, new_pos: usize) {
-        debug_assert!(new_pos <= self.capacity());
-        self.pos = new_pos;
+        SliceSink::set_pos(self, new_pos);
     }
 
     /// Extends the Sink with `data`.
