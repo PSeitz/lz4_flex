@@ -4,10 +4,8 @@ use alloc::vec::Vec;
 
 use crate::fastcpy::slice_copy;
 
-/// Returns a Sink implementation appropriate for outputting up to `required_capacity`
-/// bytes at `vec[offset..offset+required_capacity]`.
-/// It can be either a `SliceSink` (pre-filling the vec with zeroes if necessary)
-/// when the `safe-decode` feature is enabled, or `VecSink` otherwise.
+/// Returns a `SliceSink` appropriate for outputting up to `required_capacity`
+/// bytes at `vec[offset..offset+required_capacity]`, pre-filling the vec with zeroes if necessary.
 /// The argument `pos` defines the initial output position in the Sink.
 #[inline]
 #[cfg(feature = "frame")]
@@ -23,10 +21,8 @@ pub(crate) fn vec_sink_for_compression(
     }
 }
 
-/// Returns a Sink implementation appropriate for outputting up to `required_capacity`
-/// bytes at `vec[offset..offset+required_capacity]`.
-/// It can be either a `SliceSink` (pre-filling the vec with zeroes if necessary)
-/// when the `safe-decode` feature is enabled, or `VecSink` otherwise.
+/// Returns a `SliceSink` appropriate for outputting up to `required_capacity`
+/// bytes at `vec[offset..offset+required_capacity]`, pre-filling the vec with zeroes if necessary.
 /// The argument `pos` defines the initial output position in the Sink.
 #[cfg(feature = "frame")]
 #[inline]

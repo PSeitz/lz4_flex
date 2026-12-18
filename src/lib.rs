@@ -59,7 +59,6 @@
 //! ## Feature Flags
 //!
 //! - `safe-encode` uses only safe rust for encode. _enabled by default_
-//! - `safe-decode` decompression is always safe rust (kept for backwards compatibility). _enabled by default_
 //! - `frame` support for LZ4 frame format. _implies `std`, enabled by default_
 //! - `std` enables dependency on the standard library. _implies `alloc`, enabled by default_
 //! - `alloc` enables APIs that allocate, e.g. [`compress`](block/fn.compress.html) returning a
