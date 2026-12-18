@@ -191,6 +191,29 @@ fn test_minimum_compression_ratio_frame() {
     assert_lt!(ratio, 0.235);
 }
 
+#[cfg(feature = "frame")]
+#[test]
+fn test_frame_zero_size_uncompressed_block_is_rejected() {
+    use lz4_flex::frame::{Error, FrameInfo};
+
+    let mut frame_info = FrameInfo::new();
+    frame_info.content_size = Some(COMPRESSION1K.len() as u64);
+    let compressed = lz4_flex_frame_compress_with(frame_info, COMPRESSION1K).unwrap();
+
+    // Keep the 7 byte frame descriptor plus the 8 byte content size, then replace the first
+    // block header with an uncompressed block of size 0.
+    let mut tampered = compressed[..15].to_vec();
+    tampered.extend_from_slice(&0x8000_0000_u32.to_le_bytes());
+
+    // Before, the zero size parsed as an uncompressed block of length 0, which made the
+    // decoder report a clean end of stream: an empty but successful read, with the declared
+    // content size never checked.
+    assert!(matches!(
+        lz4_flex_frame_decompress(&tampered),
+        Err(Error::InvalidBlockInfo)
+    ));
+}
+
 use lz_fear::raw::compress2;
 use lz_fear::raw::U16Table;
 use lz_fear::raw::U32Table;
