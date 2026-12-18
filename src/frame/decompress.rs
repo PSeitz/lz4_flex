@@ -282,6 +282,9 @@ impl<R: io::Read> FrameDecoder<R> {
                     let ext_dict = &tail[..self.ext_dict_len];
 
                     debug_assert!(head.len() - self.dst_start >= max_block_size);
+                    // `head` reaches up to the external dictionary, which the buffer layout keeps
+                    // further out than one block, so bound the output on the frame's block size.
+                    let head = &mut head[..self.dst_start + max_block_size];
                     crate::block::decompress::decompress_internal::<true>(
                         &self.src[..len],
                         head,
