@@ -13,6 +13,13 @@ use crate::{
     sink::vec_sink_for_compression,
 };
 
+use crate::block::compress_hc::{compress_hc_linked, compress_hc_with_table, CompressTableHC};
+
+enum CompressionTable {
+    Fast(HashTable4K),
+    Hc { level: u8, table: CompressTableHC },
+}
+
 use super::Error;
 use super::{
     header::{BlockInfo, BlockMode, FrameInfo, BLOCK_INFO_SIZE, MAX_FRAME_INFO_SIZE},
@@ -74,7 +81,7 @@ pub struct FrameEncoder<W: io::Write> {
     /// _Not_ the same as `content_len` as this is reset every to 2GB.
     src_stream_offset: usize,
     /// Encoder table
-    compression_table: HashTable4K,
+    compression_table: CompressionTable,
     /// The underlying writer.
     w: W,
     /// Xxhash32 used when content checksum is enabled.
@@ -133,11 +140,52 @@ impl<W: io::Write> FrameEncoder<W> {
 
     /// Creates a new Encoder with the specified FrameInfo.
     pub fn with_frame_info(frame_info: FrameInfo, wtr: W) -> Self {
+        Self::with_compression_level(frame_info, wtr, 1)
+    }
+
+    /// Creates a new Encoder with the default settings.
+    pub fn new(wtr: W) -> Self {
+        Self::with_frame_info(Default::default(), wtr)
+    }
+
+    /// Creates a new Encoder with the specified compression level.
+    ///
+    /// The compression level ranges from 1 to 12 (matching C LZ4 CLI behavior):
+    /// - Level 1: Fast algorithm (same as default)
+    /// - Level 2: two-hash-tables algorithm
+    /// - Levels 3-9: HC algorithm with increasing search depth
+    /// - Levels 10-12: Optimal parsing algorithm for maximum compression
+    ///
+    /// All levels support both independent and linked block modes.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use std::io::Write;
+    /// let compressed_file = std::fs::File::create("datafile").unwrap();
+    /// let mut compressor = lz4_flex::frame::FrameEncoder::with_compression_level(
+    ///     lz4_flex::frame::FrameInfo::new(),
+    ///     compressed_file,
+    ///     9, // HC level 9
+    /// );
+    /// compressor.write_all(b"data to compress").unwrap();
+    /// compressor.finish().unwrap();
+    /// ```
+    pub fn with_compression_level(frame_info: FrameInfo, wtr: W, level: u8) -> Self {
+        let level = level.clamp(1, 12);
+        let compression_table = if level == 1 {
+            // 16 KB hash table for matches, same as the reference implementation.
+            CompressionTable::Fast(HashTable4K::new())
+        } else {
+            CompressionTable::Hc {
+                level,
+                table: CompressTableHC::new(),
+            }
+        };
+
         FrameEncoder {
             src: Vec::new(),
             w: wtr,
-            // 16 KB hash table for matches, same as the reference implementation.
-            compression_table: HashTable4K::new(),
+            compression_table,
             content_hasher: XxHash32::with_seed(0),
             content_len: 0,
             dst: Vec::new(),
@@ -150,11 +198,6 @@ impl<W: io::Write> FrameEncoder<W> {
             ext_dict_len: 0,
             src_stream_offset: 0,
         }
-    }
-
-    /// Creates a new Encoder with the default settings.
-    pub fn new(wtr: W) -> Self {
-        Self::with_frame_info(Default::default(), wtr)
     }
 
     /// The frame information used by this Encoder.
@@ -254,7 +297,10 @@ impl<W: io::Write> FrameEncoder<W> {
             self.src_end = 0;
             self.ext_dict_len = 0;
             self.content_hasher = XxHash32::with_seed(0);
-            self.compression_table.clear();
+            match &mut self.compression_table {
+                CompressionTable::Fast(table) => table.clear(),
+                CompressionTable::Hc { table, .. } => *table = CompressTableHC::new(),
+            }
         }
         Ok(())
     }
@@ -268,8 +314,11 @@ impl<W: io::Write> FrameEncoder<W> {
 
         // Reposition the compression table if we're anywhere near an overflowing hazard
         if self.src_stream_offset + max_block_size + WINDOW_SIZE >= u32::MAX as usize / 2 {
-            self.compression_table
-                .reposition((self.src_stream_offset - self.ext_dict_len) as _);
+            let delta = self.src_stream_offset - self.ext_dict_len;
+            match &mut self.compression_table {
+                CompressionTable::Fast(table) => table.reposition(delta as _),
+                CompressionTable::Hc { table, .. } => table.reposition(delta),
+            }
             self.src_stream_offset = self.ext_dict_len;
         }
 
@@ -277,28 +326,53 @@ impl<W: io::Write> FrameEncoder<W> {
         let input = &self.src[..self.src_end];
         // the contents of the block are between src_start and src_end
         let src = &input[self.src_start..];
+        let ext_dict = if self.ext_dict_len != 0 {
+            debug_assert_eq!(self.frame_info.block_mode, BlockMode::Linked);
+            &self.src[self.ext_dict_offset..self.ext_dict_offset + self.ext_dict_len]
+        } else {
+            b""
+        };
 
         let dst_required_size = crate::block::compress::get_maximum_output_size(src.len());
+        let mut sink = vec_sink_for_compression(&mut self.dst, 0, 0, dst_required_size);
 
-        let compress_result = if self.ext_dict_len != 0 {
-            debug_assert_eq!(self.frame_info.block_mode, BlockMode::Linked);
-            compress_internal::<_, true, _>(
-                input,
-                self.src_start,
-                &mut vec_sink_for_compression(&mut self.dst, 0, 0, dst_required_size),
-                &mut self.compression_table,
-                &self.src[self.ext_dict_offset..self.ext_dict_offset + self.ext_dict_len],
-                self.src_stream_offset,
-            )
-        } else {
-            compress_internal::<_, false, _>(
-                input,
-                self.src_start,
-                &mut vec_sink_for_compression(&mut self.dst, 0, 0, dst_required_size),
-                &mut self.compression_table,
-                b"",
-                self.src_stream_offset,
-            )
+        let compress_result = match &mut self.compression_table {
+            CompressionTable::Fast(table) => {
+                if !ext_dict.is_empty() {
+                    compress_internal::<_, true, _>(
+                        input,
+                        self.src_start,
+                        &mut sink,
+                        table,
+                        ext_dict,
+                        self.src_stream_offset,
+                    )
+                } else {
+                    compress_internal::<_, false, _>(
+                        input,
+                        self.src_start,
+                        &mut sink,
+                        table,
+                        b"",
+                        self.src_stream_offset,
+                    )
+                }
+            }
+            CompressionTable::Hc { level, table } => {
+                if self.frame_info.block_mode == BlockMode::Linked {
+                    compress_hc_linked(
+                        input,
+                        self.src_start,
+                        &mut sink,
+                        *level,
+                        table,
+                        ext_dict,
+                        self.src_stream_offset,
+                    )
+                } else {
+                    compress_hc_with_table(src, &mut sink, *level, table)
+                }
+            }
         };
 
         let (block_info, block_data) = match compress_result.map_err(Error::CompressionError)? {
