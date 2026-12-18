@@ -72,7 +72,7 @@ jobs:
       run: cargo +nightly fuzz run fuzz_decomp_corrupt_block --no-default-features --sanitizer=memory --dev -- -max_total_time=30
 
   miri:
-    name: miri (unsafe decoder)
+    name: miri
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v3
@@ -83,7 +83,8 @@ jobs:
         components: miri, rust-src
     - name: Run block tests under Miri
       # large_integer_roundtrip walks a 25 MB buffer, which takes too long under Miri
-      run: cargo +nightly miri test --no-default-features --features frame --lib block:: -- --skip large_integer_roundtrip
+      run: |
+        cargo +nightly miri test --no-default-features --features frame --lib block:: -- --skip large_integer_roundtrip
 
   semver:
     name: semver
