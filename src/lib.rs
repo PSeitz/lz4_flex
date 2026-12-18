@@ -59,7 +59,6 @@
 //! ## Feature Flags
 //!
 //! - `safe-encode` uses only safe rust for encode. _enabled by default_
-//! - `safe-decode` uses only safe rust for encode. _enabled by default_
 //! - `frame` support for LZ4 frame format. _implies `std`, enabled by default_
 //! - `std` enables dependency on the standard library. _implies `alloc`, enabled by default_
 //! - `alloc` enables APIs that allocate, e.g. [`compress`](block/fn.compress.html) returning a
@@ -106,10 +105,6 @@ pub mod frame;
 #[allow(dead_code)]
 mod fastcpy;
 
-#[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
-#[allow(dead_code)]
-mod fastcpy_unsafe;
-
 #[deprecated(
     since = "0.11.0",
     note = "This re-export is deprecated as it can be confused with the frame API and is not suitable for very large data, use block:: instead"
@@ -133,8 +128,5 @@ pub use block::{compress, compress_prepend_size};
 )]
 pub use block::{decompress, decompress_size_prepended};
 
-#[cfg_attr(
-    all(feature = "safe-encode", feature = "safe-decode"),
-    forbid(unsafe_code)
-)]
+#[cfg_attr(feature = "safe-encode", forbid(unsafe_code))]
 pub(crate) mod sink;

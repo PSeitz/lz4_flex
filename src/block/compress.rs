@@ -1013,15 +1013,13 @@ mod tests {
         let dict_cutoff = dict.len() / 2;
         let output_start = dict.len() - dict_cutoff;
         uncompressed[..output_start].copy_from_slice(&dict[dict_cutoff..]);
-        let uncomp_len = {
-            let mut sink = SliceSink::new(&mut uncompressed[..], output_start);
-            crate::block::decompress::decompress_internal::<true, _>(
-                &compressed,
-                &mut sink,
-                &dict[..dict_cutoff],
-            )
-            .unwrap()
-        };
+        let uncomp_len = crate::block::decompress::decompress_internal::<true>(
+            &compressed,
+            &mut uncompressed[..],
+            output_start,
+            &dict[..dict_cutoff],
+        )
+        .unwrap();
         assert_eq!(input.len(), uncomp_len);
         assert_eq!(
             input,

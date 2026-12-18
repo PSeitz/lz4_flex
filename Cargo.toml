@@ -8,7 +8,7 @@ homepage = "https://github.com/pseitz/lz4_flex"
 repository = "https://github.com/pseitz/lz4_flex"
 readme = "README.md"
 license = "MIT"
-version = "0.14.0"
+version = "0.15.0"
 include = ["src/*.rs", "src/frame/**/*", "src/block/**/*", "README.md", "LICENSE"]
 rust-version = "1.81"
 
@@ -35,13 +35,11 @@ git = "https://github.com/main--/rust-lz-fear"
  #git = "https://github.com/PSeitz/lz4_flex"
  #package = "lz4_flex"
  #default-features=false
- #features = ["std", "safe-encode", "safe-decode", "frame"]
+ #features = ["std", "safe-encode", "frame"]
 
 [features]
-default = ["std", "safe-encode", "safe-decode", "frame", "checked-decode"]
-safe-decode = []
+default = ["std", "safe-encode", "frame"]
 safe-encode = []
-checked-decode = [] # Adds important checks while decoding. Only remove on trusted input!
 frame = ["std", "dep:twox-hash"]
 std = ["alloc"]
 alloc = []

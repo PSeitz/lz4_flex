@@ -10,9 +10,8 @@ edition = "2018"
 cargo-fuzz = true
 
 [features]
-default = ["safe-encode", "safe-decode"]
+default = ["safe-encode"]
 safe-encode = ["lz4_flex/safe-encode"]
-safe-decode = ["lz4_flex/safe-decode"]
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }

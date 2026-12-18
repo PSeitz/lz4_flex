@@ -514,8 +514,6 @@ fn bug_fuzz_7() {
     test_decomp(data);
 }
 
-// TODO maybe also not panic for default feature flags
-#[cfg(not(feature = "safe-decode"))]
 #[test]
 fn bug_fuzz_8() {
     let data = &[

@@ -23,16 +23,12 @@ jobs:
       run: rustup component add rustfmt
     - name: Ensure no_std compiles
       run: cargo build --no-default-features
-    - name: Ensure no_std compiles for safe-decode
-      run: cargo build --no-default-features --features safe-decode
     - name: Ensure no_std compiles for safe-encode
       run: cargo build --no-default-features --features safe-encode
-    - name: Ensure no_std compiles for safe-encode and safe-decode
-      run: cargo build --no-default-features --features safe-encode --features safe-decode
     - name: Ensure no_std compiles with alloc
       run: cargo build --no-default-features --features alloc
-    - name: Ensure no_std compiles with alloc for safe-encode and safe-decode
-      run: cargo build --no-default-features --features alloc --features safe-encode --features safe-decode
+    - name: Ensure no_std compiles with alloc for safe-encode
+      run: cargo build --no-default-features --features alloc --features safe-encode
     - name: Build
       run: cargo build --verbose
     - name: Check Formatting
@@ -43,18 +39,14 @@ jobs:
       run: cargo +nightly test --features nightly
     - name: Run tests safe-encode
       run: cargo test --features safe-encode
-    - name: Run tests safe-decode
-      run: cargo test --features safe-decode
     - name: Run tests --no-default-features with frame
       run: cargo test --no-default-features --features frame
     - name: Run tests --no-default-features with frame, with nightly features
       run: cargo +nightly test --no-default-features --features frame --features nightly
-    - name: Run tests unsafe with checked-decode and frame
-      run: cargo test --no-default-features --features frame
     - name: Run tests without alloc
       run: cargo test --no-default-features --test no_alloc
-    - name: Run tests without alloc for safe-encode and safe-decode
-      run: cargo test --no-default-features --features safe-encode --features safe-decode --test no_alloc
+    - name: Run tests without alloc for safe-encode
+      run: cargo test --no-default-features --features safe-encode --test no_alloc
     - name: Install cargo fuzz
       run: cargo install cargo-fuzz
     - name: Run fuzz tests (safe)
@@ -72,7 +64,7 @@ jobs:
       run: cargo +nightly fuzz run fuzz_decomp_corrupt_block --no-default-features --sanitizer=memory --dev -- -max_total_time=30
 
   miri:
-    name: miri (unsafe decoder)
+    name: miri
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v3
@@ -83,7 +75,8 @@ jobs:
         components: miri, rust-src
     - name: Run block tests under Miri
       # large_integer_roundtrip walks a 25 MB buffer, which takes too long under Miri
-      run: cargo +nightly miri test --no-default-features --features frame --lib block:: -- --skip large_integer_roundtrip
+      run: |
+        cargo +nightly miri test --no-default-features --features frame --lib block:: -- --skip large_integer_roundtrip
 
   semver:
     name: semver
@@ -94,4 +87,3 @@ jobs:
         uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
           rust-toolchain: ${{ env.rust_stable }}
-          release-type: minor
