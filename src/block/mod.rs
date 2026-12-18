@@ -19,13 +19,7 @@
 pub(crate) mod compress;
 pub(crate) mod hashtable;
 
-#[cfg(feature = "safe-decode")]
-#[cfg_attr(feature = "safe-decode", forbid(unsafe_code))]
-pub(crate) mod decompress_safe;
-#[cfg(feature = "safe-decode")]
-pub(crate) use decompress_safe as decompress;
-
-#[cfg(not(feature = "safe-decode"))]
+#[forbid(unsafe_code)]
 pub(crate) mod decompress;
 
 pub use compress::*;
@@ -167,14 +161,8 @@ fn large_integer_roundtrip() {
     let mut sink = crate::sink::SliceSink::new(&mut buf, 0);
     self::compress::write_integer(&mut sink, value);
 
-    #[cfg(feature = "safe-decode")]
-    let value_decompressed = self::decompress_safe::read_integer(&buf, &mut 0).unwrap();
-
-    #[cfg(not(feature = "safe-decode"))]
-    let value_decompressed = {
-        let mut ptr_range = buf.as_ptr_range();
-        self::decompress::read_integer_ptr(&mut ptr_range.start, ptr_range.end).unwrap()
-    };
+    let mut slice = buf.as_slice();
+    let value_decompressed = self::decompress::read_integer(&mut slice).unwrap();
 
     assert_eq!(value, value_decompressed);
 }

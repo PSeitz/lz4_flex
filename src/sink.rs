@@ -44,44 +44,28 @@ pub(crate) fn vec_sink_for_decompression(
 
 pub(crate) trait Sink {
     /// Returns a raw ptr to the first unfilled byte of the Sink. Analogous to `[pos..].as_ptr()`.
-    #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
+    #[cfg(not(feature = "safe-encode"))]
     #[allow(dead_code)]
     unsafe fn pos_mut_ptr(&mut self) -> *mut u8;
-
-    /// read byte at position
-    #[allow(dead_code)]
-    fn byte_at(&mut self, pos: usize) -> u8;
 
     /// Pushes a byte to the end of the Sink.
     #[cfg(feature = "safe-encode")]
     fn push(&mut self, byte: u8);
 
-    #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
+    #[cfg(not(feature = "safe-encode"))]
     unsafe fn base_mut_ptr(&mut self) -> *mut u8;
 
     fn pos(&self) -> usize;
 
     fn capacity(&self) -> usize;
 
-    #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
+    #[cfg(not(feature = "safe-encode"))]
     unsafe fn set_pos(&mut self, new_pos: usize);
-
-    #[cfg(feature = "safe-decode")]
-    fn extend_with_fill(&mut self, byte: u8, len: usize);
 
     /// Extends the Sink with `data`.
     fn extend_from_slice(&mut self, data: &[u8]);
 
     fn extend_from_slice_wild(&mut self, data: &[u8], copy_len: usize);
-
-    /// Copies `len` bytes starting from `start` to the end of the Sink.
-    /// # Panics
-    /// Panics if `start` >= `pos`.
-    #[cfg(feature = "safe-decode")]
-    fn extend_from_within(&mut self, start: usize, wild_len: usize, copy_len: usize);
-
-    #[cfg(feature = "safe-decode")]
-    fn extend_from_within_overlapping(&mut self, start: usize, num_bytes: usize);
 }
 
 /// SliceSink is used as target to de/compress data into a preallocated and possibly uninitialized
@@ -111,20 +95,25 @@ impl<'a> SliceSink<'a> {
         let _ = &mut output[..pos]; // bounds check pos
         SliceSink { output, pos }
     }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.output
+    }
+
+    #[inline]
+    pub(crate) fn set_pos_safe(&mut self, new_pos: usize) {
+        debug_assert!(new_pos <= self.output.len());
+        self.pos = new_pos;
+    }
 }
 
 impl Sink for SliceSink<'_> {
     /// Returns a raw ptr to the first unfilled byte of the Sink. Analogous to `[pos..].as_ptr()`.
     #[inline]
-    #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
+    #[cfg(not(feature = "safe-encode"))]
     unsafe fn pos_mut_ptr(&mut self) -> *mut u8 {
         unsafe { self.base_mut_ptr().add(self.pos()) as *mut u8 }
-    }
-
-    /// Pushes a byte to the end of the Sink.
-    #[inline]
-    fn byte_at(&mut self, pos: usize) -> u8 {
-        self.output[pos]
     }
 
     /// Pushes a byte to the end of the Sink.
@@ -135,7 +124,7 @@ impl Sink for SliceSink<'_> {
         self.pos += 1;
     }
 
-    #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
+    #[cfg(not(feature = "safe-encode"))]
     unsafe fn base_mut_ptr(&mut self) -> *mut u8 {
         self.output.as_mut_ptr()
     }
@@ -150,18 +139,11 @@ impl Sink for SliceSink<'_> {
         self.output.len()
     }
 
-    #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
+    #[cfg(not(feature = "safe-encode"))]
     #[inline]
     unsafe fn set_pos(&mut self, new_pos: usize) {
         debug_assert!(new_pos <= self.capacity());
         self.pos = new_pos;
-    }
-
-    #[inline]
-    #[cfg(feature = "safe-decode")]
-    fn extend_with_fill(&mut self, byte: u8, len: usize) {
-        self.output[self.pos..self.pos + len].fill(byte);
-        self.pos += len;
     }
 
     /// Extends the Sink with `data`.
@@ -173,41 +155,14 @@ impl Sink for SliceSink<'_> {
     #[inline]
     fn extend_from_slice_wild(&mut self, data: &[u8], copy_len: usize) {
         assert!(copy_len <= data.len());
-        slice_copy(data, &mut self.output[self.pos..(self.pos) + data.len()]);
+        slice_copy(data, &mut self.output[self.pos..][..data.len()]);
         self.pos += copy_len;
-    }
-
-    /// Copies `len` bytes starting from `start` to the end of the Sink.
-    /// # Panics
-    /// Panics if `start` >= `pos`.
-    #[inline]
-    #[cfg(feature = "safe-decode")]
-    fn extend_from_within(&mut self, start: usize, wild_len: usize, copy_len: usize) {
-        self.output.copy_within(start..start + wild_len, self.pos);
-        self.pos += copy_len;
-    }
-
-    #[inline]
-    #[cfg(feature = "safe-decode")]
-    #[cfg_attr(feature = "nightly", optimize(size))] // to avoid loop unrolling
-    fn extend_from_within_overlapping(&mut self, start: usize, num_bytes: usize) {
-        let offset = self.pos - start;
-        for i in start + offset..start + offset + num_bytes {
-            self.output[i] = self.output[i - offset];
-        }
-        self.pos += num_bytes;
     }
 }
 
-/// PtrSink is used as target to de/compress data into a preallocated and possibly uninitialized
-/// `&[u8]`
-/// space.
-///
-///
-#[cfg(all(
-    feature = "alloc",
-    not(all(feature = "safe-encode", feature = "safe-decode"))
-))]
+/// PtrSink is used as target to compress data into a preallocated and possibly uninitialized
+/// `&[u8]` space.
+#[cfg(all(feature = "alloc", not(feature = "safe-encode")))]
 pub(crate) struct PtrSink {
     /// The working slice, which may contain uninitialized bytes
     output: *mut u8,
@@ -217,10 +172,7 @@ pub(crate) struct PtrSink {
     cap: usize,
 }
 
-#[cfg(all(
-    feature = "alloc",
-    not(all(feature = "safe-encode", feature = "safe-decode"))
-))]
+#[cfg(all(feature = "alloc", not(feature = "safe-encode")))]
 impl PtrSink {
     /// Creates a `Sink` backed by the given byte slice.
     /// `pos` defines the initial output position in the Sink.
@@ -243,35 +195,14 @@ impl PtrSink {
     }
 }
 
-#[cfg(all(
-    feature = "alloc",
-    not(all(feature = "safe-encode", feature = "safe-decode"))
-))]
+#[cfg(all(feature = "alloc", not(feature = "safe-encode")))]
 impl Sink for PtrSink {
     /// Returns a raw ptr to the first unfilled byte of the Sink. Analogous to `[pos..].as_ptr()`.
     #[inline]
-    #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
     unsafe fn pos_mut_ptr(&mut self) -> *mut u8 {
         unsafe { self.base_mut_ptr().add(self.pos()) as *mut u8 }
     }
 
-    /// Pushes a byte to the end of the Sink.
-    #[inline]
-    fn byte_at(&mut self, pos: usize) -> u8 {
-        unsafe { self.output.add(pos).read() }
-    }
-
-    /// Pushes a byte to the end of the Sink.
-    #[inline]
-    #[cfg(feature = "safe-encode")]
-    fn push(&mut self, byte: u8) {
-        unsafe {
-            self.pos_mut_ptr().write(byte);
-        }
-        self.pos += 1;
-    }
-
-    #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
     unsafe fn base_mut_ptr(&mut self) -> *mut u8 {
         self.output
     }
@@ -286,17 +217,10 @@ impl Sink for PtrSink {
         self.cap
     }
 
-    #[cfg(not(all(feature = "safe-encode", feature = "safe-decode")))]
     #[inline]
     unsafe fn set_pos(&mut self, new_pos: usize) {
         debug_assert!(new_pos <= self.capacity());
         self.pos = new_pos;
-    }
-
-    #[inline]
-    #[cfg(feature = "safe-decode")]
-    fn extend_with_fill(&mut self, _byte: u8, _len: usize) {
-        unreachable!();
     }
 
     /// Extends the Sink with `data`.
@@ -313,28 +237,12 @@ impl Sink for PtrSink {
         }
         self.pos += copy_len;
     }
-
-    /// Copies `len` bytes starting from `start` to the end of the Sink.
-    /// # Panics
-    /// Panics if `start` >= `pos`.
-    #[inline]
-    #[cfg(feature = "safe-decode")]
-    fn extend_from_within(&mut self, _start: usize, _wild_len: usize, _copy_len: usize) {
-        unreachable!();
-    }
-
-    #[inline]
-    #[cfg(feature = "safe-decode")]
-    fn extend_from_within_overlapping(&mut self, _start: usize, _num_bytes: usize) {
-        unreachable!();
-    }
 }
 
 #[cfg(test)]
 mod tests {
 
     #[test]
-    #[cfg(any(feature = "safe-encode", feature = "safe-decode"))]
     fn test_sink_slice() {
         use crate::sink::Sink;
         use crate::sink::SliceSink;
