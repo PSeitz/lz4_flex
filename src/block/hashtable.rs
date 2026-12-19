@@ -16,6 +16,7 @@ use alloc::boxed::Box;
 ///
 /// hashes and right shifts to a maximum value of 16bit, 65535
 /// The right shift is done in order to not exceed, the hashtables capacity
+#[cfg(target_pointer_width = "32")]
 #[inline]
 fn hash(sequence: u32) -> u32 {
     (sequence.wrapping_mul(2654435761_u32)) >> 16
@@ -35,6 +36,8 @@ fn hash5(sequence: usize) -> u32 {
 }
 
 pub(crate) trait HashTable {
+    /// Largest input offset an entry can hold (u16::MAX for 16-bit tables, u32::MAX for 32-bit).
+    const MAX_POS: usize = u32::MAX as usize;
     fn get_at(&self, pos: usize) -> usize;
     fn put_at(&mut self, pos: usize, val: usize);
     fn clear(&mut self);
@@ -87,6 +90,7 @@ impl HashTable4KU16 {
     }
 }
 impl HashTable for HashTable4KU16 {
+    const MAX_POS: usize = u16::MAX as usize;
     #[inline]
     fn get_at(&self, hash: usize) -> usize {
         self.dict[hash >> HASHTABLE_BIT_SHIFT_4K] as usize
@@ -98,10 +102,6 @@ impl HashTable for HashTable4KU16 {
     #[inline]
     fn clear(&mut self) {
         self.dict.fill(0);
-    }
-    #[inline]
-    fn get_hash_at(input: &[u8], pos: usize) -> usize {
-        hash(super::get_batch(input, pos)) as usize
     }
 }
 
