@@ -10,10 +10,6 @@ use crate::block::LZ4_MIN_LENGTH;
 use crate::block::MAX_DISTANCE;
 use crate::block::MFLIMIT;
 use crate::block::MINMATCH;
-#[cfg(all(feature = "alloc", not(feature = "safe-encode")))]
-use crate::sink::PtrSink;
-use crate::sink::Sink;
-use crate::sink::SliceSink;
 #[cfg(feature = "alloc")]
 #[allow(unused_imports)]
 use alloc::vec;
@@ -33,15 +29,8 @@ const INCREASE_STEPSIZE_BITSHIFT: usize = 5;
 ///
 /// This will read a native-endian 4-byte integer from some position.
 #[inline]
-#[cfg(not(feature = "safe-encode"))]
 pub(super) fn get_batch(input: &[u8], n: usize) -> u32 {
-    unsafe { read_u32_ptr(input.as_ptr().add(n)) }
-}
-
-#[inline]
-#[cfg(feature = "safe-encode")]
-pub(super) fn get_batch(input: &[u8], n: usize) -> u32 {
-    u32::from_ne_bytes(input[n..n + 4].try_into().unwrap())
+    u32::from_ne_bytes(input[n..][..4].try_into().unwrap())
 }
 
 /// Read an usize sized "batch" from some position.
@@ -49,17 +38,9 @@ pub(super) fn get_batch(input: &[u8], n: usize) -> u32 {
 /// This will read a native-endian usize from some position.
 #[inline]
 #[allow(dead_code)]
-#[cfg(not(feature = "safe-encode"))]
-pub(super) fn get_batch_arch(input: &[u8], n: usize) -> usize {
-    unsafe { read_usize_ptr(input.as_ptr().add(n)) }
-}
-
-#[inline]
-#[allow(dead_code)]
-#[cfg(feature = "safe-encode")]
 pub(super) fn get_batch_arch(input: &[u8], n: usize) -> usize {
     const USIZE_SIZE: usize = core::mem::size_of::<usize>();
-    let arr: &[u8; USIZE_SIZE] = input[n..n + USIZE_SIZE].try_into().unwrap();
+    let arr: &[u8; USIZE_SIZE] = input[n..][..USIZE_SIZE].try_into().unwrap();
     usize::from_ne_bytes(*arr)
 }
 
@@ -104,153 +85,111 @@ fn token_from_literal_and_match_length(lit_len: usize, duplicate_length: usize) 
 /// `candidate` is the candidate position in `source`
 ///
 /// The function ignores the last END_OFFSET bytes in input as those should be literals.
-#[inline]
-#[cfg(feature = "safe-encode")]
+#[inline(always)]
 fn count_same_bytes(input: &[u8], cur: &mut usize, source: &[u8], candidate: usize) -> usize {
-    const USIZE_SIZE: usize = core::mem::size_of::<usize>();
-    let cur_slice = &input[*cur..input.len() - END_OFFSET];
-    let cand_slice = &source[candidate..];
-
-    let mut num = 0;
-    for (block1, block2) in cur_slice
-        .chunks_exact(USIZE_SIZE)
-        .zip(cand_slice.chunks_exact(USIZE_SIZE))
-    {
-        let input_block = usize::from_ne_bytes(block1.try_into().unwrap());
-        let match_block = usize::from_ne_bytes(block2.try_into().unwrap());
-
-        if input_block == match_block {
-            num += USIZE_SIZE;
-        } else {
-            let diff = input_block ^ match_block;
-            num += (diff.to_le().trailing_zeros() / 8) as usize;
-            *cur += num;
-            return num;
+    const STEP: usize = core::mem::size_of::<usize>();
+    let a = &input[*cur..input.len() - END_OFFSET];
+    let b = &source[candidate..];
+    let len = a.len().min(b.len());
+    let a = &a[..len];
+    let b = &b[..len];
+    let mut matched = 0;
+    while len - matched >= STEP {
+        let x = usize::from_ne_bytes(a[matched..][..STEP].try_into().unwrap());
+        let y = usize::from_ne_bytes(b[matched..][..STEP].try_into().unwrap());
+        let diff = x ^ y;
+        if diff != 0 {
+            let total = matched + (diff.to_le().trailing_zeros() / 8) as usize;
+            *cur += total;
+            return total;
         }
+        matched += STEP;
     }
-
-    // If we're here we may have 1 to 7 bytes left to check close to the end of input
-    // or source slices. Since this is rare occurrence we mark it cold to get better
-    // ~5% better performance.
-    #[cold]
-    fn count_same_bytes_tail(a: &[u8], b: &[u8], offset: usize) -> usize {
-        a.iter()
-            .zip(b)
-            .skip(offset)
-            .take_while(|(a, b)| a == b)
-            .count()
-    }
-    num += count_same_bytes_tail(cur_slice, cand_slice, num);
-
-    *cur += num;
-    num
+    let total = matched + count_same_bytes_tail(a, b, matched);
+    *cur += total;
+    total
 }
 
-/// Counts the number of same bytes in two byte streams.
-/// `input` is the complete input
-/// `cur` is the current position in the input. it will be incremented by the number of matched
-/// bytes `source` either the same as input OR an external slice
-/// `candidate` is the candidate position in `source`
-///
-/// The function ignores the last END_OFFSET bytes in input as those should be literals.
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-fn count_same_bytes(input: &[u8], cur: &mut usize, source: &[u8], candidate: usize) -> usize {
-    let max_input_match = input.len().saturating_sub(*cur + END_OFFSET);
-    let max_candidate_match = source.len() - candidate;
-    // Considering both limits calc how far we may match in input.
-    let input_end = *cur + max_input_match.min(max_candidate_match);
-
-    let start = *cur;
-    let mut source_ptr = unsafe { source.as_ptr().add(candidate) };
-
-    // compare 4/8 bytes blocks depending on the arch
-    const STEP_SIZE: usize = core::mem::size_of::<usize>();
-    while *cur + STEP_SIZE <= input_end {
-        let diff = read_usize_ptr(unsafe { input.as_ptr().add(*cur) }) ^ read_usize_ptr(source_ptr);
-
-        if diff == 0 {
-            *cur += STEP_SIZE;
-            unsafe {
-                source_ptr = source_ptr.add(STEP_SIZE);
-            }
-        } else {
-            *cur += (diff.to_le().trailing_zeros() / 8) as usize;
-            return *cur - start;
-        }
-    }
-
-    // compare 4 bytes block
-    #[cfg(target_pointer_width = "64")]
-    {
-        if input_end - *cur >= 4 {
-            let diff = read_u32_ptr(unsafe { input.as_ptr().add(*cur) }) ^ read_u32_ptr(source_ptr);
-
-            if diff == 0 {
-                *cur += 4;
-                unsafe {
-                    source_ptr = source_ptr.add(4);
-                }
-            } else {
-                *cur += (diff.to_le().trailing_zeros() / 8) as usize;
-                return *cur - start;
-            }
-        }
-    }
-
-    // compare 2 bytes block
-    if input_end - *cur >= 2
-        && unsafe { read_u16_ptr(input.as_ptr().add(*cur)) == read_u16_ptr(source_ptr) }
-    {
-        *cur += 2;
-        unsafe {
-            source_ptr = source_ptr.add(2);
-        }
-    }
-
-    if *cur < input_end
-        && unsafe { input.as_ptr().add(*cur).read() } == unsafe { source_ptr.read() }
-    {
-        *cur += 1;
-    }
-
-    *cur - start
-}
-
-/// Write an integer to the output.
-///
-/// Each additional byte then represent a value from 0 to 255, which is added to the previous value
-/// to produce a total length. When the byte value is 255, another byte must read and added, and so
-/// on. There can be any number of bytes of value "255" following token
-#[inline]
-pub(super) fn write_integer(output: &mut impl Sink, mut n: usize) {
-    // Note: Since `n` is usually < 0xFF and writing multiple bytes to the output
-    // requires 2 branches of bound check (due to the possibility of add overflows)
-    // the simple byte at a time implementation below is faster in most cases.
-    while n >= 0xFF {
-        n -= 0xFF;
-        push_byte(output, 0xFF);
-    }
-    push_byte(output, n as u8);
-}
-
-/// Handle the last bytes from the input as literals
 #[cold]
-fn handle_last_literals(output: &mut impl Sink, input: &[u8], start: usize) {
+#[inline(never)]
+fn count_same_bytes_tail(a: &[u8], b: &[u8], matched: usize) -> usize {
+    a[matched..]
+        .iter()
+        .zip(&b[matched..])
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// Writes a length value to output at output_pos and returns the new output_pos.
+/// The common case (< 255) is a single byte and stays inline.
+#[inline]
+pub(super) fn write_integer(output: &mut [u8], output_pos: usize, n: usize) -> usize {
+    if n < 0xFF {
+        output[output_pos] = n as u8;
+        output_pos + 1
+    } else {
+        write_integer_long(output, output_pos, n)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn write_integer_long(output: &mut [u8], output_pos: usize, mut n: usize) -> usize {
+    let count = n / 0xFF;
+    n -= count * 0xFF;
+    let out = &mut output[output_pos..];
+    out[..count].fill(0xFF);
+    out[count] = n as u8;
+    output_pos + count + 1
+}
+
+/// Writes literals and a match when there are >= 15 literals or near the end of input/output.
+#[inline(never)]
+fn write_literals_and_match_long(
+    output: &mut [u8],
+    literals: &[u8],
+    offset: u16,
+    duplicate_length: usize,
+) -> usize {
+    let lit_len = literals.len();
+    output[0] = token_from_literal_and_match_length(lit_len, duplicate_length);
+    let mut written = 1;
+    if lit_len >= 0xF {
+        written = write_integer(output, written, lit_len - 0xF);
+    }
+    output[written..][..lit_len].copy_from_slice(literals);
+    written += lit_len;
+    output[written..][..2].copy_from_slice(&offset.to_le_bytes());
+    written += 2;
+    if duplicate_length >= 0xF {
+        written = write_integer(output, written, duplicate_length - 0xF);
+    }
+    written
+}
+
+/// Handle the last bytes from the input as literals and return total bytes written.
+#[cold]
+fn handle_last_literals(
+    output: &mut [u8],
+    mut output_pos: usize,
+    input: &[u8],
+    start: usize,
+) -> usize {
     let lit_len = input.len() - start;
 
     let token = token_from_literal(lit_len);
-    push_byte(output, token);
+    output[output_pos] = token;
+    output_pos += 1;
     if lit_len >= 0xF {
-        write_integer(output, lit_len - 0xF);
+        output_pos = write_integer(output, output_pos, lit_len - 0xF);
     }
     // Now, write the actual literals.
-    output.extend_from_slice(&input[start..]);
+    output[output_pos..][..lit_len].copy_from_slice(&input[start..]);
+    output_pos + lit_len
 }
 
 /// Moves the cursors back as long as the bytes match, to find additional bytes in a duplicate
 #[inline]
-#[cfg(feature = "safe-encode")]
 fn backtrack_match(
     input: &[u8],
     cur: &mut usize,
@@ -268,23 +207,19 @@ fn backtrack_match(
     }
 }
 
-/// Moves the cursors back as long as the bytes match, to find additional bytes in a duplicate
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-fn backtrack_match(
-    input: &[u8],
-    cur: &mut usize,
-    literal_start: usize,
-    source: &[u8],
-    candidate: &mut usize,
-) {
-    while unsafe {
-        *candidate > 0
-            && *cur > literal_start
-            && input.get_unchecked(*cur - 1) == source.get_unchecked(*candidate - 1)
-    } {
-        *cur -= 1;
-        *candidate -= 1;
+/// Writes a match with 0 literals (token has 0 in the upper 4 bits, followed directly by
+/// the 2-byte offset and match length if >= 15) and returns the number of bytes written.
+#[inline(always)]
+fn write_only_match(output: &mut [u8], offset: u16, duplicate_length: usize) -> usize {
+    if output.len() < 4 {
+        return write_literals_and_match_long(output, b"", offset, duplicate_length);
+    }
+    output[0] = duplicate_length.min(0xF) as u8;
+    output[1..3].copy_from_slice(&offset.to_le_bytes());
+    if duplicate_length >= 0xF {
+        write_integer(output, 3, duplicate_length - 0xF)
+    } else {
+        3
     }
 }
 
@@ -308,23 +243,23 @@ fn backtrack_match(
 /// Returns the number of bytes written (compressed) into `output`.
 ///
 /// # Const parameters
-/// `USE_DICT`: Disables usage of ext_dict (it'll panic if a non-empty slice is used).
-/// In other words, this generates more optimized code when an external dictionary isn't used.
-///
-/// A similar const argument could be used to disable the Prefix mode (eg. USE_PREFIX),
-/// which would impose `input_pos == 0 && input_stream_offset == 0`. Experiments didn't
-/// show significant improvement though.
+/// - `USE_DICT`: When true, supports external dictionaries, prefixes, and streaming blocks
+///   (non-zero `input_pos` or `input_stream_offset`). When false, compiles a simpler loop
+///   for compressing a single block.
 // Intentionally avoid inlining.
 // Empirical tests revealed it to be rarely better but often significantly detrimental.
 #[inline(never)]
-pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool, S: Sink>(
+pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
     input: &[u8],
     input_pos: usize,
-    output: &mut S,
+    output: &mut [u8],
     dict: &mut T,
     ext_dict: &[u8],
     input_stream_offset: usize,
 ) -> Result<usize, CompressError> {
+    let input_pos = if USE_DICT { input_pos } else { 0 };
+    let input_stream_offset = if USE_DICT { input_stream_offset } else { 0 };
+    debug_assert!(USE_DICT || input.len() <= T::MAX_POS);
     assert!(input_pos <= input.len());
     if USE_DICT {
         assert!(ext_dict.len() <= super::WINDOW_SIZE);
@@ -337,14 +272,13 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool, S: Sink>(
     } else {
         assert!(ext_dict.is_empty());
     }
-    if output.capacity() - output.pos() < get_maximum_output_size(input.len() - input_pos) {
+    if output.len() < get_maximum_output_size(input.len() - input_pos) {
         return Err(CompressError::OutputTooSmall);
     }
 
-    let output_start_pos = output.pos();
+    let mut output_pos = 0usize;
     if input.len() - input_pos < LZ4_MIN_LENGTH {
-        handle_last_literals(output, input, input_pos);
-        return Ok(output.pos() - output_start_pos);
+        return Ok(handle_last_literals(output, output_pos, input, input_pos));
     }
 
     let ext_dict_stream_offset = input_stream_offset - ext_dict.len();
@@ -360,13 +294,15 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool, S: Sink>(
         cur = 1;
     }
 
+    // Kept outside the loop so the consecutive-match loop can start the next search after one
+    // failed check.
+    let mut non_match_count = 1 << INCREASE_STEPSIZE_BITSHIFT;
     loop {
         // Read the next block into two sections, the literals and the duplicates.
         let mut step_size;
         let mut candidate;
         let mut candidate_source;
         let mut offset;
-        let mut non_match_count = 1 << INCREASE_STEPSIZE_BITSHIFT;
         // The number of bytes before our cursor, where the duplicate starts.
         let mut next_cur = cur;
 
@@ -381,15 +317,15 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool, S: Sink>(
 
             // Same as cur + MFLIMIT > input.len()
             if cur > end_pos_check {
-                handle_last_literals(output, input, literal_start);
-                return Ok(output.pos() - output_start_pos);
+                return Ok(handle_last_literals(
+                    output,
+                    output_pos,
+                    input,
+                    literal_start,
+                ));
             }
-            // Find a candidate in the dictionary with the hash of the current four bytes.
-            // Unchecked is safe as long as the values from the hash function don't exceed the size
-            // of the table. This is ensured by right shifting the hash values
-            // (`dict_bitshift`) to fit them in the table
-
-            // [Bounds Check]: Can be elided due to `end_pos_check` above
+            // Find a candidate in the dictionary with the hash of the current bytes.
+            // Bounds check is eliminated because cur <= input.len() - MFLIMIT.
             let hash = T::get_hash_at(input, cur);
             candidate = dict.get_at(hash);
             dict.put_at(hash, cur + input_stream_offset);
@@ -402,37 +338,34 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool, S: Sink>(
             //   candidate actually matches what we search for.
             // - We can address up to 16-bit offset, hence we are only able to address the candidate
             //   if its offset is less than or equals to 0xFFFF.
-            if input_stream_offset + cur - candidate > MAX_DISTANCE {
+            // checked_sub proves candidate <= cur, eliminating bounds checks on candidate below.
+            let Some(distance) = (input_stream_offset + cur).checked_sub(candidate) else {
+                continue;
+            };
+            // 16-bit tables are only used for inputs < 64 KB, so distance always fits in
+            // MAX_DISTANCE.
+            if (USE_DICT || T::MAX_POS > MAX_DISTANCE) && distance > MAX_DISTANCE {
                 continue;
             }
 
             if candidate >= input_stream_offset {
                 // match within input
-                offset = (input_stream_offset + cur - candidate) as u16;
+                offset = distance as u16;
                 candidate -= input_stream_offset;
                 candidate_source = input;
-            } else if USE_DICT {
-                // Sanity check, which may fail if we lost history beyond MAX_DISTANCE
-                debug_assert!(
-                    candidate >= ext_dict_stream_offset,
-                    "Lost history in ext dict mode"
-                );
+            } else if USE_DICT && candidate >= ext_dict_stream_offset {
                 // match within ext dict
-                offset = (input_stream_offset + cur - candidate) as u16;
+                offset = distance as u16;
                 candidate -= ext_dict_stream_offset;
                 candidate_source = ext_dict;
             } else {
                 // Match is not reachable anymore
                 // eg. compressing an independent block frame w/o clearing
                 // the matches tables, only increasing input_stream_offset.
-                // Sanity check
-                debug_assert!(input_pos == 0, "Lost history in prefix mode");
                 continue;
             }
-            // [Bounds Check]: Candidate is coming from the Hashmap. It can't be out of bounds, but
-            // impossible to prove for the compiler and remove the bounds checks.
             let cand_bytes: u32 = get_batch(candidate_source, candidate);
-            // [Bounds Check]: Should be able to be elided due to `end_pos_check`.
+            // Bounds check is eliminated (reuses the load from get_hash_at above).
             let curr_bytes: u32 = get_batch(input, cur);
 
             if cand_bytes == curr_bytes {
@@ -450,99 +383,94 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool, S: Sink>(
         );
 
         // The length (in bytes) of the literals section.
-        let lit_len = cur - literal_start;
+        let literals = &input[literal_start..cur];
+        let input_from_literals = &input[literal_start..];
 
         // Generate the higher half of the token.
         cur += MINMATCH;
         candidate += MINMATCH;
         let duplicate_length = count_same_bytes(input, &mut cur, candidate_source, candidate);
 
-        // Note: The `- 2` offset was copied from the reference implementation, it could be
-        // arbitrary.
-        let hash = T::get_hash_at(input, cur - 2);
-        dict.put_at(hash, cur - 2 + input_stream_offset);
-
-        let token = token_from_literal_and_match_length(lit_len, duplicate_length);
-
-        // Push the token to the output stream.
-        push_byte(output, token);
-        // If we were unable to fit the literals length into the token, write the extensional
-        // part.
-        if lit_len >= 0xF {
-            write_integer(output, lit_len - 0xF);
+        if USE_DICT {
+            // Note: The `- 2` offset was copied from the reference implementation, it could be
+            // arbitrary. Clamping to input.len() - 8 keeps the 8-byte hash read in bounds.
+            let hash_pos = (cur - 2).min(input.len() - 8);
+            let hash = T::get_hash_at(input, hash_pos);
+            dict.put_at(hash, hash_pos + input_stream_offset);
         }
 
-        // Now, write the actual literals.
-        //
-        // The unsafe version copies blocks of 8bytes, and therefore may copy up to 7bytes more than
-        // needed. This is safe, because the last 12 bytes (MF_LIMIT) are handled in
-        // handle_last_literals.
-        copy_literals_wild(output, input, literal_start, lit_len);
-        // write the offset in little endian.
-        push_u16(output, offset);
-
-        // If we were unable to fit the duplicates length into the token, write the
-        // extensional part.
-        if duplicate_length >= 0xF {
-            write_integer(output, duplicate_length - 0xF);
+        // Write token, literals, offset, and match length.
+        // Fast path for short literals (< 15): one bounds check covers token (1) + literals (<= 14)
+        // + offset (2) + 1-byte match length (1) = 18 bytes.
+        let out = &mut output[output_pos..];
+        let lit_len = literals.len();
+        if lit_len < 0xF && out.len() >= 18 && input_from_literals.len() >= 16 {
+            // Write the token.
+            out[0] = token_from_literal_and_match_length(lit_len, duplicate_length);
+            // Copy 16 bytes at once instead of a variable-length copy. Any extra bytes past
+            // lit_len are overwritten by the offset and subsequent writes.
+            out[1..17].copy_from_slice(&input_from_literals[..16]);
+            let mut written = 1 + lit_len;
+            // Write the offset in little endian.
+            out[written..][..2].copy_from_slice(&offset.to_le_bytes());
+            written += 2;
+            // If we were unable to fit the duplicates length into the token, write the extensional
+            // part.
+            if duplicate_length >= 0xF {
+                written = write_integer(out, written, duplicate_length - 0xF);
+            }
+            output_pos += written;
+        } else {
+            output_pos += write_literals_and_match_long(out, literals, offset, duplicate_length);
         }
         literal_start = cur;
-    }
-}
 
-#[inline]
-#[cfg(feature = "safe-encode")]
-fn push_byte(output: &mut impl Sink, el: u8) {
-    output.push(el);
-}
-
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-fn push_byte(output: &mut impl Sink, el: u8) {
-    unsafe {
-        core::ptr::write(output.pos_mut_ptr(), el);
-        output.set_pos(output.pos() + 1);
-    }
-}
-
-#[inline]
-#[cfg(feature = "safe-encode")]
-fn push_u16(output: &mut impl Sink, el: u16) {
-    output.extend_from_slice(&el.to_le_bytes());
-}
-
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-fn push_u16(output: &mut impl Sink, el: u16) {
-    unsafe {
-        core::ptr::copy_nonoverlapping(el.to_le_bytes().as_ptr(), output.pos_mut_ptr(), 2);
-        output.set_pos(output.pos() + 2);
-    }
-}
-
-#[inline(always)] // (always) necessary otherwise compiler fails to inline it
-#[cfg(feature = "safe-encode")]
-fn copy_literals_wild(output: &mut impl Sink, input: &[u8], input_start: usize, len: usize) {
-    output.extend_from_slice_wild(&input[input_start..input_start + len], len)
-}
-
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-fn copy_literals_wild(output: &mut impl Sink, input: &[u8], input_start: usize, len: usize) {
-    debug_assert!(input_start + len / 8 * 8 + ((len % 8) != 0) as usize * 8 <= input.len());
-    debug_assert!(output.pos() + len / 8 * 8 + ((len % 8) != 0) as usize * 8 <= output.capacity());
-    unsafe {
-        // Note: This used to be a wild copy loop of 8 bytes, but the compiler consistently
-        // transformed it into a call to memcopy, which hurts performance significantly for
-        // small copies, which are common.
-        let start_ptr = input.as_ptr().add(input_start);
-        match len {
-            0..=8 => core::ptr::copy_nonoverlapping(start_ptr, output.pos_mut_ptr(), 8),
-            9..=16 => core::ptr::copy_nonoverlapping(start_ptr, output.pos_mut_ptr(), 16),
-            17..=24 => core::ptr::copy_nonoverlapping(start_ptr, output.pos_mut_ptr(), 24),
-            _ => core::ptr::copy_nonoverlapping(start_ptr, output.pos_mut_ptr(), len),
+        if USE_DICT {
+            non_match_count = 1 << INCREASE_STEPSIZE_BITSHIFT;
+            continue;
         }
-        output.set_pos(output.pos() + len);
+
+        // Fast path when another match starts right after this one (0 literals in between).
+        // Because lit_len is 0 and cur == literal_start, we can skip the search loop,
+        // backtracking, and literal copy, writing just [token, offset] directly.
+        // Hashing cur - 2 and cur together also lets the CPU overlap both loads and hashes.
+        loop {
+            if cur > end_pos_check {
+                return Ok(handle_last_literals(
+                    output,
+                    output_pos,
+                    input,
+                    literal_start,
+                ));
+            }
+            // saturating_sub lets the compiler see prev <= cur and skip bounds checks.
+            let prev = cur.saturating_sub(2);
+            let hash_prev = T::get_hash_at(input, prev);
+            let hash_cur = T::get_hash_at(input, cur);
+            dict.put_at(hash_prev, prev);
+            let candidate = dict.get_at(hash_cur);
+            dict.put_at(hash_cur, cur);
+
+            // checked_sub proves candidate <= cur, eliminating bounds checks on candidate below.
+            let Some(distance) = cur.checked_sub(candidate) else {
+                break;
+            };
+            if T::MAX_POS > MAX_DISTANCE && distance > MAX_DISTANCE {
+                break;
+            }
+            if get_batch(input, candidate) != get_batch(input, cur) {
+                break;
+            }
+
+            cur += MINMATCH;
+            let duplicate_length = count_same_bytes(input, &mut cur, input, candidate + MINMATCH);
+            literal_start = cur;
+            output_pos +=
+                write_only_match(&mut output[output_pos..], distance as u16, duplicate_length);
+        }
+        // We already checked cur and found no match, so continue at cur + 1.
+        cur += 1;
+        non_match_count = (1 << INCREASE_STEPSIZE_BITSHIFT) + 1;
     }
 }
 
@@ -553,23 +481,23 @@ fn copy_literals_wild(output: &mut impl Sink, input: &[u8], input_start: usize, 
 ///
 /// Returns the number of bytes written (compressed) into `output`.
 #[inline]
-pub(crate) fn compress_into_sink_with_dict<const USE_DICT: bool>(
+pub(crate) fn compress_into_with_dict_internal<const USE_DICT: bool>(
     input: &[u8],
-    output: &mut impl Sink,
+    output: &mut [u8],
     mut dict_data: &[u8],
 ) -> Result<usize, CompressError> {
     if USE_DICT && dict_data.len() < MINMATCH {
-        return compress_into_sink_without_dict(input, output);
+        return compress_into_without_dict(input, output);
     }
 
     if dict_data.len() + input.len() < u16::MAX as usize {
         let mut dict = HashTable4KU16::new();
         init_dict(&mut dict, &mut dict_data);
-        compress_internal::<_, USE_DICT, _>(input, 0, output, &mut dict, dict_data, dict_data.len())
+        compress_internal::<_, USE_DICT>(input, 0, output, &mut dict, dict_data, dict_data.len())
     } else {
         let mut dict = HashTable4K::new();
         init_dict(&mut dict, &mut dict_data);
-        compress_internal::<_, USE_DICT, _>(input, 0, output, &mut dict, dict_data, dict_data.len())
+        compress_internal::<_, USE_DICT>(input, 0, output, &mut dict, dict_data, dict_data.len())
     }
 }
 
@@ -577,11 +505,8 @@ pub(crate) fn compress_into_sink_with_dict<const USE_DICT: bool>(
 /// inlining.
 #[cold]
 #[inline(never)]
-fn compress_into_sink_without_dict(
-    input: &[u8],
-    output: &mut impl Sink,
-) -> Result<usize, CompressError> {
-    compress_into_sink_with_dict::<false>(input, output, b"")
+fn compress_into_without_dict(input: &[u8], output: &mut [u8]) -> Result<usize, CompressError> {
+    compress_into_with_dict_internal::<false>(input, output, b"")
 }
 
 #[inline]
@@ -614,7 +539,7 @@ pub const fn get_maximum_output_size(input_len: usize) -> usize {
 /// Returns the number of bytes written (compressed) into `output`.
 #[inline]
 pub fn compress_into(input: &[u8], output: &mut [u8]) -> Result<usize, CompressError> {
-    compress_into_sink_with_dict::<false>(input, &mut SliceSink::new(output, 0), b"")
+    compress_into_with_dict_internal::<false>(input, output, b"")
 }
 
 /// Compress all bytes of `input` into `output`.
@@ -629,7 +554,7 @@ pub fn compress_into_with_dict(
     output: &mut [u8],
     dict_data: &[u8],
 ) -> Result<usize, CompressError> {
-    compress_into_sink_with_dict::<true>(input, &mut SliceSink::new(output, 0), dict_data)
+    compress_into_with_dict_internal::<true>(input, output, dict_data)
 }
 
 #[cfg(feature = "alloc")]
@@ -644,43 +569,17 @@ fn compress_into_vec_with_dict<const USE_DICT: bool>(
     if USE_DICT && dict_data.len() < MINMATCH {
         return compress_into_vec_without_dict(input, prepend_size);
     }
-    #[cfg(feature = "safe-encode")]
-    let mut compressed = {
-        let mut compressed: Vec<u8> = vec![0u8; max_compressed_size];
-        let out = if prepend_size {
-            compressed[..4].copy_from_slice(&(input.len() as u32).to_le_bytes());
-            &mut compressed[4..]
-        } else {
-            &mut compressed
-        };
-        let compressed_len =
-            compress_into_sink_with_dict::<USE_DICT>(input, &mut SliceSink::new(out, 0), dict_data)
-                .unwrap();
-
-        compressed.truncate(prepend_size_num_bytes + compressed_len);
-        compressed
+    let mut compressed: Vec<u8> = vec![0u8; max_compressed_size];
+    let out = if prepend_size {
+        compressed[..4].copy_from_slice(&(input.len() as u32).to_le_bytes());
+        &mut compressed[4..]
+    } else {
+        &mut compressed
     };
-    #[cfg(not(feature = "safe-encode"))]
-    let mut compressed = {
-        let mut vec = Vec::with_capacity(max_compressed_size);
-        let start_pos = if prepend_size {
-            vec.extend_from_slice(&(input.len() as u32).to_le_bytes());
-            4
-        } else {
-            0
-        };
-        let compressed_len = compress_into_sink_with_dict::<USE_DICT>(
-            input,
-            &mut PtrSink::from_vec(&mut vec, start_pos),
-            dict_data,
-        )
-        .unwrap();
-        unsafe {
-            vec.set_len(prepend_size_num_bytes + compressed_len);
-        }
-        vec
-    };
+    let compressed_len =
+        compress_into_with_dict_internal::<USE_DICT>(input, out, dict_data).unwrap();
 
+    compressed.truncate(prepend_size_num_bytes + compressed_len);
     compressed.shrink_to_fit();
     compressed
 }
@@ -806,47 +705,13 @@ pub fn compress_into_with_table(
     match table {
         CompressTable::Small(dict) => {
             dict.clear();
-            compress_internal::<_, false, _>(input, 0, &mut SliceSink::new(output, 0), dict, b"", 0)
+            compress_internal::<_, false>(input, 0, output, dict, b"", 0)
         }
         CompressTable::Large(dict) => {
             dict.clear();
-            compress_internal::<_, false, _>(input, 0, &mut SliceSink::new(output, 0), dict, b"", 0)
+            compress_internal::<_, false>(input, 0, output, dict, b"", 0)
         }
     }
-}
-
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-fn read_u16_ptr(input: *const u8) -> u16 {
-    let mut num: u16 = 0;
-    unsafe {
-        core::ptr::copy_nonoverlapping(input, &mut num as *mut u16 as *mut u8, 2);
-    }
-    num
-}
-
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-fn read_u32_ptr(input: *const u8) -> u32 {
-    let mut num: u32 = 0;
-    unsafe {
-        core::ptr::copy_nonoverlapping(input, &mut num as *mut u32 as *mut u8, 4);
-    }
-    num
-}
-
-#[inline]
-#[cfg(not(feature = "safe-encode"))]
-fn read_usize_ptr(input: *const u8) -> usize {
-    let mut num: usize = 0;
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            input,
-            &mut num as *mut usize as *mut u8,
-            core::mem::size_of::<usize>(),
-        );
-    }
-    num
 }
 
 #[cfg(test)]
@@ -987,16 +852,6 @@ mod tests {
             uncompressed.truncate(uncompressed_len);
             assert_eq!(uncompressed, input);
         }
-    }
-
-    #[test]
-    #[cfg(all(miri, not(feature = "safe-encode")))]
-    fn miri_compress_into_with_short_dict_reads_past_dict() {
-        let input = [0u8; 13];
-        let dict = [0u8; 1];
-        let mut output = vec![0u8; get_maximum_output_size(input.len())];
-
-        let _ = compress_into_with_dict(&input, &mut output, &dict);
     }
 
     #[test]

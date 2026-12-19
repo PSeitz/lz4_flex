@@ -19,9 +19,7 @@
 
 use std::{fmt, io};
 
-#[cfg_attr(feature = "safe-encode", forbid(unsafe_code))]
 pub(crate) mod compress;
-#[forbid(unsafe_code)]
 pub(crate) mod decompress;
 pub(crate) mod header;
 

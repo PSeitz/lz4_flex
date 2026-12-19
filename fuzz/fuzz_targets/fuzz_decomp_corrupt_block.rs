@@ -20,8 +20,6 @@ fuzz_target!(|fuzz_data: FuzzData| {
     let dict = &DICT[..fuzz_data.dict_size];
     let output_size = fuzz_data.output_size;
 
-    // use decompress functions which for the unsafe feature use an uninitialized Vec,
-    // making this fuzz test interesting for MemorySanitizer
     let result = if dict.is_empty() {
         decompress(&input, output_size)
     } else {

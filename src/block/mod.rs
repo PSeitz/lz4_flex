@@ -15,11 +15,9 @@
 //! ```
 //!
 
-#[cfg_attr(feature = "safe-encode", forbid(unsafe_code))]
 pub(crate) mod compress;
 pub(crate) mod hashtable;
 
-#[forbid(unsafe_code)]
 pub(crate) mod decompress;
 
 pub use compress::*;
@@ -158,8 +156,7 @@ fn large_integer_roundtrip() {
     let value = u32_max + u32_max / 2;
 
     let mut buf = vec![0u8; value / 255 + 1];
-    let mut sink = crate::sink::SliceSink::new(&mut buf, 0);
-    self::compress::write_integer(&mut sink, value);
+    self::compress::write_integer(&mut buf, 0, value);
 
     let mut slice = buf.as_slice();
     let value_decompressed = self::decompress::read_integer(&mut slice).unwrap();

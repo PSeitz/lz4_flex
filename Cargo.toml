@@ -1,6 +1,6 @@
 [package]
 authors = ["Pascal Seitz <pascal.seitz@gmail.com>", "Arthur Silva <arthurprs@gmail.com>", "ticki <Ticki@users.noreply.github.com>"]
-description = "Fastest LZ4 implementation in Rust, no unsafe by default."
+description = "Fastest LZ4 implementation in Rust, no unsafe."
 edition = "2021"
 keywords = ["compression", "lz4", "compress", "decompression", "decompress"]
 name = "lz4_flex"
@@ -35,11 +35,10 @@ git = "https://github.com/main--/rust-lz-fear"
  #git = "https://github.com/PSeitz/lz4_flex"
  #package = "lz4_flex"
  #default-features=false
- #features = ["std", "safe-encode", "frame"]
+ #features = ["std", "frame"]
 
 [features]
-default = ["std", "safe-encode", "frame"]
-safe-encode = []
+default = ["std", "frame"]
 frame = ["std", "dep:twox-hash"]
 std = ["alloc"]
 alloc = []
