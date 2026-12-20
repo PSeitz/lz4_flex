@@ -101,11 +101,6 @@ fn test_roundtrip(bytes: impl AsRef<[u8]>) {
     lz4_cpp_compatibility(bytes);
 }
 
-/// disabled in miri case
-#[cfg(miri)]
-fn lz4_cpp_compatibility(_bytes: &[u8]) {}
-
-#[cfg(not(miri))]
 fn lz4_cpp_compatibility(bytes: &[u8]) {
     // compress with lz4 cpp, decompress with rust
     if !bytes.is_empty() {
@@ -147,7 +142,6 @@ fn lz4_cpp_compatibility(bytes: &[u8]) {
 }
 
 #[test]
-#[cfg_attr(miri, ignore)]
 fn compare_compression() {
     print_compression_ration(COMPRESSION1K, "1k");
     print_compression_ration(COMPRESSION34K, "34k");
@@ -319,7 +313,7 @@ fn print_compression_ration(input: &'static [u8], name: &str) {
 // }
 
 #[cfg(test)]
-mod checked_decode {
+mod decompress_error {
     use super::*;
 
     #[test]
@@ -564,7 +558,6 @@ fn big_compression() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore)]
 fn test_text_10mb() {
     test_roundtrip(COMPRESSION10MB);
 }
@@ -595,7 +588,6 @@ proptest! {
     })]
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn proptest_roundtrip(v in vec_of_vec()) {
         let data: Vec<u8>  = v.iter().flat_map(|v|v.iter()).cloned().collect::<Vec<_>>();
         test_roundtrip(data);  // sum of the sum of all vectors.
@@ -698,7 +690,6 @@ mod frame {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn block_size() {
         let mut last_compressed_len = usize::MAX;
         for block_size in &[
@@ -723,7 +714,6 @@ mod frame {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     // `Max8MB` is missing on purpose: it's `#[non_exhaustive]`, so it can't be named from outside
     // the crate. That it can't be encoded is asserted by a unit test in `src/frame/header.rs`.
     fn block_size_roundtrip() {
@@ -772,7 +762,6 @@ mod frame {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn legacy_frame() {
         const DECOMPRESSION10MB_LEGACY: &[u8] = include_bytes!("../benches/dickens.lz4");
         let uncompressed = lz4_flex_frame_decompress(DECOMPRESSION10MB_LEGACY).unwrap();
@@ -816,7 +805,6 @@ mod test_compression {
         }
 
         #[test]
-        #[cfg_attr(miri, ignore)]
         fn test_comp_lz4_linked() {
             print_ratio(
                 "Ratio 1k C",

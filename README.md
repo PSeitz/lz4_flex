@@ -9,27 +9,41 @@
 Fastest LZ4 implementation in Rust. Originally based on [redox-os' lz4 compression](https://crates.io/crates/lz4-compress), but now a complete rewrite.
 The results in the table are from a benchmark in this project (66Kb JSON, 10MB dickens) with the block format. 
 
-AMD Ryzen 7 5900HX, rustc 1.69.0 (84c898d65 2023-04-16), Manjaro, CPU Boost Disabled, CPU Governor: Performance
+AMD EPYC 9R45 (x86_64, Zen 5), rustc 1.100.0, Linux
 
 66Kb JSON
 |    Compressor        | Compression | Decompression | Ratio		 |
 |----------------------|-------------|---------------|---------------|
-| lz4_flex unsafe w. unchecked_decode  | 1615 MiB/s   | 5973 MiB/s    | 0.2284   	 |
-| lz4_flex unsafe | 1615 MiB/s   | 5512 MiB/s    | 0.2284   	 |
-| lz4_flex safe        | 1272 MiB/s   | 4540 MiB/s    | 0.2284   	 |
-| lzzz (lz4 1.9.3)     | 1469 MiB/s   | 5313 MiB/s    | 0.2283   	 |
-| lz4_fear             | 662 MiB/s   | 939 MiB/s     | 0.2283	     |
-| snap                 | 1452 MiB/s   | 1649 MiB/s     | 0.2242      |
+| lz4_flex             | 2992 MiB/s  | 11230 MiB/s   | 0.2290   	 |
+| lzzzz (lz4 1.10.0)   | 2726 MiB/s  | 11051 MiB/s   | 0.2284   	 |
+| lz4_fear             | 1321 MiB/s  | 2770 MiB/s    | 0.2284	     |
+| snap                 | 2515 MiB/s  | 5399 MiB/s    | 0.2243      |
 
 10 Mb dickens
 |    Compressor        | Compression | Decompression | Ratio		 |
 |----------------------|-------------|---------------|---------------|
-| lz4_flex unsafe w. unchecked_decode       | 347 MiB/s   | 3168 MiB/s    |  0.6372  	 |
-| lz4_flex unsafe      | 347 MiB/s   | 2734 MiB/s    |  0.6372  	 |
-| lz4_flex safe        | 259 MiB/s   | 2338 MiB/s    | 0.6372 |
-| lzzz (lz4 1.9.3)     | 324 MiB/s | 2759 MiB/s    | 0.6372 |
-| lz4_fear             | 201 MiB/s   | 370 MiB/s     | 0.6372 |
-| snap                 | 286 MiB/s   | 679 MiB/s     | 0.6276 |
+| lz4_flex             | 548 MiB/s   | 4795 MiB/s    | 0.6373 |
+| lzzzz (lz4 1.10.0)   | 540 MiB/s   | 4981 MiB/s    | 0.6372 |
+| lz4_fear             | 300 MiB/s   | 662 MiB/s     | 0.6372 |
+| snap                 | 412 MiB/s   | 1200 MiB/s    | 0.6276 |
+
+AWS Graviton4 (ARM64, Neoverse-V2), rustc 1.100.0, Linux
+
+66Kb JSON
+|    Compressor        | Compression | Decompression | Ratio		 |
+|----------------------|-------------|---------------|---------------|
+| lz4_flex             | 1818 MiB/s  | 7100 MiB/s    | 0.2290   	 |
+| lzzzz (lz4 1.10.0)   | 1777 MiB/s  | 6199 MiB/s    | 0.2284   	 |
+| lz4_fear             | 650 MiB/s   | 1981 MiB/s    | 0.2284	     |
+| snap                 | 1687 MiB/s  | 3690 MiB/s    | 0.2243      |
+
+10 Mb dickens
+|    Compressor        | Compression | Decompression | Ratio		 |
+|----------------------|-------------|---------------|---------------|
+| lz4_flex             | 442 MiB/s   | 2953 MiB/s    | 0.6373 |
+| lzzzz (lz4 1.10.0)   | 438 MiB/s   | 3042 MiB/s    | 0.6372 |
+| lz4_fear             | 227 MiB/s   | 612 MiB/s     | 0.6372 |
+| snap                 | 362 MiB/s   | 987 MiB/s     | 0.6276 |
 
 ## Features
 - Very good logo
@@ -37,21 +51,15 @@ AMD Ryzen 7 5900HX, rustc 1.69.0 (84c898d65 2023-04-16), Manjaro, CPU Boost Disa
 - LZ4 Frame format (thanks @arthurprs)
 - High performance
 - 1,5s clean release build time
-- Feature flags to configure safe/unsafe code usage
+- 100% safe Rust (`#![forbid(unsafe_code)]`)
 - no-std support with block format (thanks @coolreader18)
 - 32-bit support
 
 ## Usage: 
-Decompression always uses safe Rust. Compression uses no unsafe via the default feature flag "safe-encode", which you can disable (e.g. with no-default-features) if you need more performance.
+Both compression and decompression always use safe Rust.
 
-Safe:
-```
-lz4_flex = { version = "0.12" }
-```
-
-Performance:
-```
-lz4_flex = { version = "0.12", default-features = false, features = ["alloc"] }
+```toml
+lz4_flex = { version = "0.15" }
 ```
 
 ### Block Format
@@ -82,8 +90,7 @@ either placed on the stack (8-16KB depending on input size) or provided by the c
 ## Benchmarks
 The benchmark is run with criterion, the test files are in the benches folder.
 
-Currently 4 implementations are compared, this one, [lz-fear](https://github.com/main--/rust-lz-fear), the [c version via rust bindings](https://crates.io/crates/lzzzz) and [snappy](https://github.com/burntsushi/rust-snappy). 
-The lz4-flex version is tested with the feature flags safe-decode and safe-encode switched on and off.
+Currently 4 implementations are compared, this one, [lz-fear](https://github.com/main--/rust-lz-fear), the [c version via rust bindings](https://crates.io/crates/lzzzz) and [snappy](https://github.com/burntsushi/rust-snappy).
 
 - lz4_cpp: https://crates.io/crates/lzzzz
 - lz-fear: https://github.com/main--/rust-lz-fear
@@ -104,12 +111,6 @@ Tested on AMD Ryzen 7 5900HX, rustc 1.69.0 (84c898d65 2023-04-16), Manjaro, CPU 
 ![Compress](./compress_bench_safe.svg)
 
 ![Decompress](./decompress_bench_safe.svg)
-
-## Miri
-
-[Miri](https://github.com/rust-lang/miri) can be used to find issues related to incorrect unsafe usage:
-
-`MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-disable-stacked-borrows" cargo +nightly miri test --no-default-features --features frame`
 
 ## Fuzzer
 This fuzz target generates corrupted data for the decompressor:\
