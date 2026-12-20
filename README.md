@@ -14,16 +14,16 @@ AMD EPYC 9R45 (x86_64, Zen 5), rustc 1.100.0, Linux
 66Kb JSON
 |    Compressor        | Compression | Decompression | Ratio		 |
 |----------------------|-------------|---------------|---------------|
-| lz4_flex             | 2992 MiB/s  | 11230 MiB/s   | 0.2290   	 |
-| lzzzz (lz4 1.10.0)   | 2726 MiB/s  | 11051 MiB/s   | 0.2284   	 |
+| lz4_flex             | 2992 MiB/s  | 11483 MiB/s   | 0.2290   	 |
+| lzzzz (lz4 1.10.0)   | 2726 MiB/s  | 11099 MiB/s   | 0.2284   	 |
 | lz4_fear             | 1321 MiB/s  | 2770 MiB/s    | 0.2284	     |
 | snap                 | 2515 MiB/s  | 5399 MiB/s    | 0.2243      |
 
 10 Mb dickens
 |    Compressor        | Compression | Decompression | Ratio		 |
 |----------------------|-------------|---------------|---------------|
-| lz4_flex             | 548 MiB/s   | 4795 MiB/s    | 0.6373 |
-| lzzzz (lz4 1.10.0)   | 540 MiB/s   | 4981 MiB/s    | 0.6372 |
+| lz4_flex             | 548 MiB/s   | 5045 MiB/s    | 0.6373 |
+| lzzzz (lz4 1.10.0)   | 540 MiB/s   | 5003 MiB/s    | 0.6372 |
 | lz4_fear             | 300 MiB/s   | 662 MiB/s     | 0.6372 |
 | snap                 | 412 MiB/s   | 1200 MiB/s    | 0.6276 |
 
@@ -32,16 +32,16 @@ AWS Graviton4 (ARM64, Neoverse-V2), rustc 1.100.0, Linux
 66Kb JSON
 |    Compressor        | Compression | Decompression | Ratio		 |
 |----------------------|-------------|---------------|---------------|
-| lz4_flex             | 1818 MiB/s  | 7100 MiB/s    | 0.2290   	 |
-| lzzzz (lz4 1.10.0)   | 1777 MiB/s  | 6199 MiB/s    | 0.2284   	 |
+| lz4_flex             | 1818 MiB/s  | 7518 MiB/s    | 0.2290   	 |
+| lzzzz (lz4 1.10.0)   | 1777 MiB/s  | 6222 MiB/s    | 0.2284   	 |
 | lz4_fear             | 650 MiB/s   | 1981 MiB/s    | 0.2284	     |
 | snap                 | 1687 MiB/s  | 3690 MiB/s    | 0.2243      |
 
 10 Mb dickens
 |    Compressor        | Compression | Decompression | Ratio		 |
 |----------------------|-------------|---------------|---------------|
-| lz4_flex             | 442 MiB/s   | 2953 MiB/s    | 0.6373 |
-| lzzzz (lz4 1.10.0)   | 438 MiB/s   | 3042 MiB/s    | 0.6372 |
+| lz4_flex             | 442 MiB/s   | 3226 MiB/s    | 0.6373 |
+| lzzzz (lz4 1.10.0)   | 438 MiB/s   | 3047 MiB/s    | 0.6372 |
 | lz4_fear             | 227 MiB/s   | 612 MiB/s     | 0.6372 |
 | snap                 | 362 MiB/s   | 987 MiB/s     | 0.6276 |
 

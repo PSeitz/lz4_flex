@@ -66,6 +66,12 @@ fn read_match_offset(input: &mut &[u8]) -> Result<usize, DecompressError> {
 
 #[cold]
 #[inline(never)]
+fn copy_match_tail_2(output: &mut [u8], output_pos: usize, start: usize) {
+    output.copy_within(start + 16..start + 18, output_pos + 16);
+}
+
+#[cold]
+#[inline(never)]
 #[cfg_attr(feature = "nightly", optimize(size))] // to avoid loop unrolling
 fn copy_overlapping(output: &mut [u8], pos: usize, start: usize, match_length: usize) {
     let dst = &mut output[start..pos + match_length];
@@ -140,9 +146,6 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
             let offset =
                 u16::from_le_bytes([in_chunk[literal_length], in_chunk[literal_length + 1]])
                     as usize;
-            if offset == 0 {
-                return Err(DecompressError::OffsetZero);
-            }
 
             if USE_DICT && offset > output_pos {
                 let copied =
@@ -155,14 +158,29 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
                 match_length -= copied;
             }
 
-            // In this branch we know that match_length is at most 18 (14 + MINMATCH).
-            // When offset >= match_length, we can copy 18 bytes at once (wild copy) safely.
+            // In this branch match_length is at most 18 (14 + MINMATCH).
+            // When offset >= match_length (>= 4), offset is guaranteed non-zero, so the zero
+            // check is deferred to the rare overlapping branch below.
             let start = output_pos
                 .checked_sub(offset)
                 .ok_or(DecompressError::OffsetOutOfBounds)?;
             if offset >= match_length {
-                output.copy_within(start..start + 18, output_pos);
+                // Re-slicing to output_pos + 16 eliminates both panic bounds checks that
+                // copy_within otherwise emits on start + 16 and output_pos. Copying 16 bytes
+                // inline and moving the rare 17-18 byte tail to a cold helper emits a single
+                // 16-byte SIMD load/store on the common path.
+                let copy_end = output_pos + 16;
+                debug_assert!(copy_end <= output.len());
+                if copy_end <= output.len() {
+                    output[..copy_end].copy_within(start..start + 16, output_pos);
+                }
+                if match_length > 16 {
+                    copy_match_tail_2(output, output_pos, start);
+                }
             } else {
+                if offset == 0 {
+                    return Err(DecompressError::OffsetZero);
+                }
                 copy_overlapping(output, output_pos, start, match_length);
             }
             output_pos += match_length;

@@ -11,7 +11,7 @@ use super::header::{
     MAX_FRAME_INFO_SIZE, MIN_FRAME_INFO_SIZE,
 };
 use super::Error;
-use crate::block::WINDOW_SIZE;
+use crate::block::{decompress::decompress_internal, WINDOW_SIZE};
 
 /// A reader for decompressing the LZ4 frame format
 ///
@@ -106,7 +106,7 @@ impl<R: io::Read> FrameDecoder<R> {
     fn read_frame_info(&mut self) -> Result<usize, io::Error> {
         let mut buffer = [0u8; MAX_FRAME_INFO_SIZE];
 
-        match self.r.read(&mut buffer[..MAGIC_NUMBER_SIZE])? {
+        match read_retry(&mut self.r, &mut buffer[..MAGIC_NUMBER_SIZE])? {
             0 => return Ok(0),
             MAGIC_NUMBER_SIZE => (),
             read => self.r.read_exact(&mut buffer[read..MAGIC_NUMBER_SIZE])?,
@@ -115,10 +115,10 @@ impl<R: io::Read> FrameDecoder<R> {
         if u32::from_le_bytes(buffer[0..MAGIC_NUMBER_SIZE].try_into().unwrap())
             != LZ4F_LEGACY_MAGIC_NUMBER
         {
-            match self
-                .r
-                .read(&mut buffer[MAGIC_NUMBER_SIZE..MIN_FRAME_INFO_SIZE])?
-            {
+            match read_retry(
+                &mut self.r,
+                &mut buffer[MAGIC_NUMBER_SIZE..MIN_FRAME_INFO_SIZE],
+            )? {
                 0 => return Ok(0),
                 MIN_FRAME_INFO_SIZE => (),
                 read => self
@@ -138,23 +138,8 @@ impl<R: io::Read> FrameDecoder<R> {
             return Err(Error::DictionaryNotSupported.into());
         }
 
-        let max_block_size = frame_info.block_size.get_size();
-        let dst_size = if frame_info.block_mode == BlockMode::Linked {
-            // In linked mode we consume the output (bumping dst_start) but leave the
-            // beginning of dst to be used as a prefix in subsequent blocks.
-            // That is at least until we have at least `max_block_size + WINDOW_SIZE`
-            // bytes in dst, then we setup an ext_dict with the last WINDOW_SIZE bytes
-            // and the output goes to the beginning of dst again.
-            // Since we always want to be able to write a full block (up to max_block_size)
-            // we need a buffer with at least `max_block_size * 2 + WINDOW_SIZE` bytes.
-            max_block_size * 2 + WINDOW_SIZE
-        } else {
-            max_block_size
-        };
         self.src.clear();
         self.dst.clear();
-        self.src.reserve_exact(max_block_size);
-        self.dst.reserve_exact(dst_size);
         self.current_frame_info = Some(frame_info);
         self.content_hasher = XxHash32::with_seed(0);
         self.content_len = 0;
@@ -164,23 +149,43 @@ impl<R: io::Read> FrameDecoder<R> {
         Ok(required)
     }
 
-    #[inline]
-    fn read_checksum(r: &mut R) -> Result<u32, io::Error> {
-        let mut checksum_buffer = [0u8; size_of::<u32>()];
-        r.read_exact(&mut checksum_buffer[..])?;
-        let checksum = u32::from_le_bytes(checksum_buffer);
-        Ok(checksum)
-    }
-
-    #[inline]
-    fn check_block_checksum(data: &[u8], expected_checksum: u32) -> Result<(), io::Error> {
-        let mut block_hasher = XxHash32::with_seed(0);
-        block_hasher.write(data);
-        let calc_checksum = block_hasher.finish() as u32;
-        if calc_checksum != expected_checksum {
-            return Err(Error::BlockChecksumError.into());
+    fn read_next_block_info(&mut self) -> io::Result<Option<DataBlock>> {
+        let mut buffer = [0u8; 4];
+        if let Err(err) = self.r.read_exact(&mut buffer) {
+            if err.kind() == ErrorKind::UnexpectedEof {
+                return Ok(None);
+            }
+            return Err(err);
         }
-        Ok(())
+        match BlockInfo::read(&buffer)? {
+            BlockInfo::Uncompressed(len) => Ok(Some(DataBlock {
+                len: len as usize,
+                is_compressed: false,
+            })),
+            BlockInfo::Compressed(len) => Ok(Some(DataBlock {
+                len: len as usize,
+                is_compressed: true,
+            })),
+            BlockInfo::EndMark => {
+                let frame_info = self.current_frame_info.as_ref().unwrap();
+                if let Some(expected) = frame_info.content_size {
+                    if self.content_len != expected {
+                        return Err(Error::ContentLengthError {
+                            expected,
+                            actual: self.content_len,
+                        }
+                        .into());
+                    }
+                }
+                if frame_info.content_checksum
+                    && read_checksum(&mut self.r)? != self.content_hasher.finish() as u32
+                {
+                    return Err(Error::ContentChecksumError.into());
+                }
+                self.current_frame_info = None;
+                Ok(None)
+            }
+        }
     }
 
     fn read_block(&mut self) -> io::Result<usize> {
@@ -189,14 +194,24 @@ impl<R: io::Read> FrameDecoder<R> {
 
         // Adjust dst buffer offsets to decompress the next block
         let max_block_size = frame_info.block_size.get_size();
-        if frame_info.block_mode == BlockMode::Linked {
+        let is_linked = frame_info.block_mode == BlockMode::Linked;
+        let dst_size = if is_linked {
+            max_block_size * 2 + WINDOW_SIZE
+        } else {
+            max_block_size
+        };
+        if self.dst.capacity() < dst_size {
+            self.dst.reserve_exact(dst_size - self.dst.len());
+        }
+        if is_linked {
             // In linked mode we consume the output (bumping dst_start) but leave the
             // beginning of dst to be used as a prefix in subsequent blocks.
             // That is at least until we have at least `max_block_size + WINDOW_SIZE`
             // bytes in dst, then we setup an ext_dict with the last WINDOW_SIZE bytes
             // and the output goes to the beginning of dst again.
-            debug_assert_eq!(self.dst.capacity(), max_block_size * 2 + WINDOW_SIZE);
-            if self.dst_start + max_block_size > self.dst.capacity() {
+            // Since we always want to be able to write a full block (up to max_block_size)
+            // we need a buffer with at least `max_block_size * 2 + WINDOW_SIZE` bytes.
+            if self.dst_start + max_block_size > dst_size {
                 // Output might not fit in the buffer.
                 // The ext_dict will become the last WINDOW_SIZE bytes
                 debug_assert!(self.dst_start >= max_block_size + WINDOW_SIZE);
@@ -219,121 +234,42 @@ impl<R: io::Read> FrameDecoder<R> {
             }
         } else {
             debug_assert_eq!(self.ext_dict_len, 0);
-            debug_assert_eq!(self.dst.capacity(), max_block_size);
             self.dst_start = 0;
             self.dst_end = 0;
         }
 
-        // Read and decompress block
-        let block_info = {
-            let mut buffer = [0u8; 4];
-            if let Err(err) = self.r.read_exact(&mut buffer) {
-                if err.kind() == ErrorKind::UnexpectedEof {
-                    return Ok(0);
-                } else {
-                    return Err(err);
-                }
-            }
-            BlockInfo::read(&buffer)?
+        let Some(block) = self.read_next_block_info()? else {
+            return Ok(0);
         };
-        match block_info {
-            BlockInfo::Uncompressed(len) => {
-                let len = len as usize;
-                if len > max_block_size {
-                    return Err(Error::BlockTooBig.into());
-                }
-                // TODO: Attempt to avoid initialization of read buffer when
-                // https://github.com/rust-lang/rust/issues/78485 stabilizes
-                self.r.read_exact(vec_resize_and_get_mut(
-                    &mut self.dst,
-                    self.dst_start,
-                    self.dst_start + len,
-                ))?;
-                if frame_info.block_checksums {
-                    let expected_checksum = Self::read_checksum(&mut self.r)?;
-                    Self::check_block_checksum(
-                        &self.dst[self.dst_start..self.dst_start + len],
-                        expected_checksum,
-                    )?;
-                }
+        let frame_info = self.current_frame_info.as_ref().unwrap();
+        let (output, ext_dict) = if is_linked && self.ext_dict_len != 0 {
+            debug_assert!(self.dst_start + max_block_size <= self.ext_dict_offset);
+            let (head, tail) = self.dst.split_at_mut(self.ext_dict_offset);
+            debug_assert!(head.len() - self.dst_start >= max_block_size);
+            (head, &tail[..self.ext_dict_len])
+        } else {
+            (
+                vec_resize_and_get_mut(&mut self.dst, 0, self.dst_start + max_block_size),
+                &[][..],
+            )
+        };
+        let written = decode_block(
+            &mut self.r,
+            &mut self.src,
+            frame_info,
+            block,
+            output,
+            self.dst_start,
+            ext_dict,
+        )?;
 
-                self.dst_end += len;
-                self.content_len += len as u64;
-            }
-            BlockInfo::Compressed(len) => {
-                let len = len as usize;
-                if len > max_block_size {
-                    return Err(Error::BlockTooBig.into());
-                }
-                // TODO: Attempt to avoid initialization of read buffer when
-                // https://github.com/rust-lang/rust/issues/78485 stabilizes
-                self.r
-                    .read_exact(vec_resize_and_get_mut(&mut self.src, 0, len))?;
-                if frame_info.block_checksums {
-                    let expected_checksum = Self::read_checksum(&mut self.r)?;
-                    Self::check_block_checksum(&self.src[..len], expected_checksum)?;
-                }
-
-                let with_dict_mode =
-                    frame_info.block_mode == BlockMode::Linked && self.ext_dict_len != 0;
-                let decomp_size = if with_dict_mode {
-                    debug_assert!(self.dst_start + max_block_size <= self.ext_dict_offset);
-                    let (head, tail) = self.dst.split_at_mut(self.ext_dict_offset);
-                    let ext_dict = &tail[..self.ext_dict_len];
-
-                    debug_assert!(head.len() - self.dst_start >= max_block_size);
-                    crate::block::decompress::decompress_internal::<true>(
-                        &self.src[..len],
-                        head,
-                        self.dst_start,
-                        ext_dict,
-                    )
-                } else {
-                    // Independent blocks OR linked blocks with only prefix data
-                    debug_assert!(self.dst.capacity() - self.dst_start >= max_block_size);
-                    self.dst.resize(self.dst_start + max_block_size, 0);
-                    crate::block::decompress::decompress_internal::<false>(
-                        &self.src[..len],
-                        &mut self.dst,
-                        self.dst_start,
-                        b"",
-                    )
-                }
-                .map_err(Error::DecompressionError)?;
-
-                self.dst_end += decomp_size;
-                self.content_len += decomp_size as u64;
-            }
-
-            BlockInfo::EndMark => {
-                if let Some(expected) = frame_info.content_size {
-                    if self.content_len != expected {
-                        return Err(Error::ContentLengthError {
-                            expected,
-                            actual: self.content_len,
-                        }
-                        .into());
-                    }
-                }
-                if frame_info.content_checksum {
-                    let expected_checksum = Self::read_checksum(&mut self.r)?;
-                    let calc_checksum = self.content_hasher.finish() as u32;
-                    if calc_checksum != expected_checksum {
-                        return Err(Error::ContentChecksumError.into());
-                    }
-                }
-                self.current_frame_info = None;
-                return Ok(0);
-            }
-        }
-
-        // Content checksum, if applicable
+        self.dst_end += written;
+        self.content_len += written as u64;
         if frame_info.content_checksum {
             self.content_hasher
                 .write(&self.dst[self.dst_start..self.dst_end]);
         }
-
-        Ok(self.dst_end - self.dst_start)
+        Ok(written)
     }
 
     fn read_more(&mut self) -> io::Result<usize> {
@@ -385,20 +321,59 @@ impl<R: io::Read> io::Read for FrameDecoder<R> {
     }
 
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
-        let mut written = 0;
-        loop {
-            match self.fill_buf() {
-                Ok([]) => return Ok(written),
-                Ok(b) => {
-                    buf.extend_from_slice(b);
-                    let len = b.len();
-                    self.consume(len);
-                    written += len;
+        if self.current_frame_info.is_some() {
+            let start = buf.len();
+            loop {
+                match self.fill_buf() {
+                    Ok([]) => return Ok(buf.len() - start),
+                    Ok(b) => {
+                        let len = b.len();
+                        buf.extend_from_slice(b);
+                        self.consume(len);
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
             }
         }
+        if self.read_frame_info()? == 0 {
+            return Ok(0);
+        }
+
+        let frame_info = self.current_frame_info.clone().unwrap();
+        let max_block_size = frame_info.block_size.get_size();
+        let is_linked = frame_info.block_mode == BlockMode::Linked;
+        let frame_start = buf.len();
+
+        while let Some(block) = self.read_next_block_info()? {
+            let max_output = if !block.is_compressed {
+                block.len.min(max_block_size)
+            } else if let Some(size) = frame_info.content_size {
+                size.saturating_sub(self.content_len)
+                    .min(max_block_size as u64) as usize
+            } else {
+                max_block_size
+            };
+            let cur_len = buf.len();
+            let prefix_start = if is_linked { frame_start } else { cur_len };
+            buf.resize(cur_len + max_output, 0);
+            let written = decode_block(
+                &mut self.r,
+                &mut self.src,
+                &frame_info,
+                block,
+                &mut buf[prefix_start..],
+                cur_len - prefix_start,
+                b"",
+            )
+            .inspect_err(|_| buf.truncate(cur_len))?;
+            buf.truncate(cur_len + written);
+            self.content_len += written as u64;
+            if frame_info.content_checksum {
+                self.content_hasher.write(&buf[cur_len..cur_len + written]);
+            }
+        }
+        Ok(buf.len() - frame_start)
     }
 }
 
@@ -431,6 +406,59 @@ impl<R: fmt::Debug + io::Read> fmt::Debug for FrameDecoder<R> {
             .field("current_frame_info", &self.current_frame_info)
             .finish()
     }
+}
+
+fn read_retry<R: io::Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match r.read(buf) {
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            res => return res,
+        }
+    }
+}
+
+#[inline]
+fn read_checksum<R: io::Read>(r: &mut R) -> io::Result<u32> {
+    let mut checksum_buffer = [0u8; size_of::<u32>()];
+    r.read_exact(&mut checksum_buffer[..])?;
+    Ok(u32::from_le_bytes(checksum_buffer))
+}
+
+struct DataBlock {
+    len: usize,
+    is_compressed: bool,
+}
+
+fn decode_block<R: io::Read>(
+    r: &mut R,
+    src: &mut Vec<u8>,
+    frame_info: &FrameInfo,
+    block: DataBlock,
+    output: &mut [u8],
+    output_pos: usize,
+    ext_dict: &[u8],
+) -> Result<usize, Error> {
+    if block.len > frame_info.block_size.get_size() {
+        return Err(Error::BlockTooBig);
+    }
+    let raw = if block.is_compressed {
+        vec_resize_and_get_mut(src, 0, block.len)
+    } else {
+        &mut output[output_pos..output_pos + block.len]
+    };
+    r.read_exact(raw)?;
+    if frame_info.block_checksums && read_checksum(r)? != XxHash32::oneshot(0, raw) {
+        return Err(Error::BlockChecksumError);
+    }
+    if !block.is_compressed {
+        return Ok(block.len);
+    }
+    if ext_dict.is_empty() {
+        decompress_internal::<false>(&src[..block.len], output, output_pos, b"")
+    } else {
+        decompress_internal::<true>(&src[..block.len], output, output_pos, ext_dict)
+    }
+    .map_err(Error::DecompressionError)
 }
 
 /// Similar to `v.get_mut(start..end) but will adjust the len if needed.
