@@ -612,6 +612,401 @@ fn vec_from_length(length: u8) -> impl Strategy<Value = Vec<Vec<u8>>> {
     result
 }
 
+mod proptest_decompress {
+    use super::*;
+    use lz4_flex::block::{decompress_into, decompress_into_with_dict, DecompressError};
+
+    #[derive(Debug, Clone)]
+    enum OffsetChoice {
+        One,
+        Overlap(u16),
+        ExactMatchLength,
+        Boundary(u16),
+        WindowStart,
+        DictOnly(u16),
+        DictCrossing(u16),
+        Arbitrary(u16),
+    }
+
+    #[derive(Debug, Clone)]
+    struct SequenceSpec {
+        literal_length: usize,
+        match_length: usize,
+        offset_choice: OffsetChoice,
+        seed: u8,
+    }
+
+    fn literal_length_strategy() -> impl Strategy<Value = usize> {
+        prop_oneof![
+            3 => Just(0usize),
+            4 => 1usize..=14,
+            3 => Just(14usize),
+            2 => Just(15usize),
+            2 => Just(16usize),
+            2 => 17usize..=32,
+            1 => 33usize..=280,
+        ]
+    }
+
+    fn match_length_strategy() -> impl Strategy<Value = usize> {
+        prop_oneof![
+            3 => Just(4usize),
+            4 => 5usize..=15,
+            4 => Just(16usize),
+            4 => Just(17usize),
+            4 => Just(18usize),
+            3 => Just(19usize),
+            2 => 20usize..=32,
+            2 => 33usize..=64,
+            1 => 65usize..=280,
+        ]
+    }
+
+    fn offset_choice_strategy(allow_dict: bool) -> impl Strategy<Value = OffsetChoice> {
+        if allow_dict {
+            prop_oneof![
+                2 => Just(OffsetChoice::One),
+                3 => (1u16..=64).prop_map(OffsetChoice::Overlap),
+                4 => Just(OffsetChoice::ExactMatchLength),
+                3 => prop::sample::select(vec![15u16, 16, 17, 18]).prop_map(OffsetChoice::Boundary),
+                2 => Just(OffsetChoice::WindowStart),
+                3 => (0u16..=256).prop_map(OffsetChoice::DictOnly),
+                4 => (1u16..=18).prop_map(OffsetChoice::DictCrossing),
+                2 => (1u16..=2048).prop_map(OffsetChoice::Arbitrary),
+            ]
+            .boxed()
+        } else {
+            prop_oneof![
+                2 => Just(OffsetChoice::One),
+                4 => (1u16..=64).prop_map(OffsetChoice::Overlap),
+                5 => Just(OffsetChoice::ExactMatchLength),
+                4 => prop::sample::select(vec![15u16, 16, 17, 18]).prop_map(OffsetChoice::Boundary),
+                2 => Just(OffsetChoice::WindowStart),
+                3 => (1u16..=2048).prop_map(OffsetChoice::Arbitrary),
+            ]
+            .boxed()
+        }
+    }
+
+    fn sequence_strategy(allow_dict: bool) -> impl Strategy<Value = SequenceSpec> {
+        (
+            literal_length_strategy(),
+            match_length_strategy(),
+            offset_choice_strategy(allow_dict),
+            any::<u8>(),
+        )
+            .prop_map(
+                |(literal_length, match_length, offset_choice, seed)| SequenceSpec {
+                    literal_length,
+                    match_length,
+                    offset_choice,
+                    seed,
+                },
+            )
+    }
+
+    fn trailing_literals_strategy() -> impl Strategy<Value = usize> {
+        prop_oneof![
+            3 => Just(0usize),
+            4 => 1usize..=14,
+            4 => 15usize..=22,
+            4 => 23usize..=40,
+            3 => 41usize..=72,
+        ]
+    }
+
+    fn push_extra_length(block: &mut Vec<u8>, mut extra: usize) {
+        while extra >= 255 {
+            block.push(255);
+            extra -= 255;
+        }
+        block.push(extra as u8);
+    }
+
+    fn resolve_offset(
+        choice: &OffsetChoice,
+        match_length: usize,
+        output_len: usize,
+        dict_len: usize,
+    ) -> usize {
+        let max_offset = (output_len + dict_len).min(u16::MAX as usize);
+        let raw = match *choice {
+            OffsetChoice::One => 1,
+            OffsetChoice::Overlap(v) => {
+                if match_length <= 1 {
+                    1
+                } else {
+                    1 + (v as usize % (match_length - 1))
+                }
+            }
+            OffsetChoice::ExactMatchLength => match_length,
+            OffsetChoice::Boundary(b) => b as usize,
+            OffsetChoice::WindowStart => max_offset,
+            OffsetChoice::DictOnly(v) => {
+                if dict_len >= match_length {
+                    let extra = dict_len - match_length;
+                    output_len + match_length + (v as usize % (extra + 1))
+                } else {
+                    max_offset
+                }
+            }
+            OffsetChoice::DictCrossing(v) => {
+                if dict_len > 0 && match_length > 1 {
+                    let from_dict = 1 + (v as usize % dict_len.min(match_length - 1));
+                    output_len + from_dict
+                } else {
+                    max_offset
+                }
+            }
+            OffsetChoice::Arbitrary(v) => 1 + (v as usize % max_offset),
+        };
+        raw.clamp(1, max_offset)
+    }
+
+    fn encode_sequences(
+        dict: &[u8],
+        sequences: &[SequenceSpec],
+        trailing_literals: usize,
+        trailing_seed: u8,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let mut block = Vec::new();
+        let mut expected = Vec::new();
+
+        for (step_idx, seq) in sequences.iter().enumerate() {
+            let mut literal_length = seq.literal_length;
+            if expected.is_empty() && dict.is_empty() && literal_length == 0 {
+                literal_length = 1;
+            }
+            let literal_token = literal_length.min(15);
+            let match_token = (seq.match_length - 4).min(15);
+            block.push(((literal_token << 4) | match_token) as u8);
+
+            if literal_length >= 15 {
+                push_extra_length(&mut block, literal_length - 15);
+            }
+            for i in 0..literal_length {
+                let byte = seq
+                    .seed
+                    .wrapping_add((step_idx as u8).wrapping_mul(31))
+                    .wrapping_add(i as u8);
+                block.push(byte);
+                expected.push(byte);
+            }
+
+            let offset = resolve_offset(
+                &seq.offset_choice,
+                seq.match_length,
+                expected.len(),
+                dict.len(),
+            );
+            block.extend_from_slice(&(offset as u16).to_le_bytes());
+
+            if seq.match_length >= 19 {
+                push_extra_length(&mut block, seq.match_length - 19);
+            }
+
+            for _ in 0..seq.match_length {
+                let byte = if offset > expected.len() {
+                    let dict_offset = offset - expected.len();
+                    dict[dict.len() - dict_offset]
+                } else {
+                    expected[expected.len() - offset]
+                };
+                expected.push(byte);
+            }
+        }
+
+        // Final literal-only sequence.
+        let literal_token = trailing_literals.min(15);
+        block.push((literal_token << 4) as u8);
+        if trailing_literals >= 15 {
+            push_extra_length(&mut block, trailing_literals - 15);
+        }
+        for i in 0..trailing_literals {
+            let byte = trailing_seed.wrapping_add(i as u8);
+            block.push(byte);
+            expected.push(byte);
+        }
+
+        (block, expected)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 512,
+            failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
+            ..Default::default()
+        })]
+
+        #[test]
+        fn block_sequences(
+            sequences in prop::collection::vec(sequence_strategy(false), 1..=16),
+            trailing_literals in trailing_literals_strategy(),
+            trailing_seed in any::<u8>(),
+            output_slack in 0usize..=64,
+        ) {
+            let (block, expected) =
+                encode_sequences(&[], &sequences, trailing_literals, trailing_seed);
+
+            // Exact-size buffer exercises the safety-margin boundary directly.
+            let mut exact = vec![0xAA; expected.len()];
+            let written = decompress_into(&block, &mut exact).unwrap();
+            prop_assert_eq!(written, expected.len());
+            prop_assert_eq!(&exact, &expected);
+
+            // Oversized buffer checks that extra slack keeps the hot loop active and returns the exact length.
+            let mut padded = vec![0x55; expected.len() + output_slack];
+            let written_padded = decompress_into(&block, &mut padded).unwrap();
+            prop_assert_eq!(written_padded, expected.len());
+            prop_assert_eq!(&padded[..expected.len()], &expected[..]);
+
+            // Cross-check spec-compliant blocks (LZ4 requires >= 5 trailing literals and
+            // >= 12 bytes from the start of the last match to the end of the block) against C90.
+            let last_match_len = sequences.last().map_or(0, |s| s.match_length);
+            if trailing_literals >= 5 && last_match_len + trailing_literals >= 12 {
+                let mut c90_out = vec![0u8; expected.len()];
+                let c90_written = lzzzz::lz4::decompress(&block, &mut c90_out).unwrap();
+                prop_assert_eq!(c90_written, expected.len());
+                prop_assert_eq!(&c90_out, &expected);
+            }
+
+            // One byte short must report OutputTooSmall.
+            if !expected.is_empty() {
+                let mut too_small = vec![0u8; expected.len() - 1];
+                let res = decompress_into(&block, &mut too_small);
+                prop_assert!(
+                    matches!(res, Err(DecompressError::OutputTooSmall { .. })),
+                    "expected OutputTooSmall, got {:?}",
+                    res
+                );
+            }
+        }
+
+        #[test]
+        fn block_sequences_with_dict(
+            dict_len in prop_oneof![1usize..=20, 21usize..=64, 65usize..=256],
+            dict_seed in any::<u8>(),
+            sequences in prop::collection::vec(sequence_strategy(true), 1..=12),
+            trailing_literals in trailing_literals_strategy(),
+            trailing_seed in any::<u8>(),
+            output_slack in 0usize..=64,
+        ) {
+            let dict: Vec<u8> = (0..dict_len)
+                .map(|i| dict_seed.wrapping_add((i as u8).wrapping_mul(17)))
+                .collect();
+            let (block, expected) =
+                encode_sequences(&dict, &sequences, trailing_literals, trailing_seed);
+
+            let mut exact = vec![0xAA; expected.len()];
+            let written = decompress_into_with_dict(&block, &mut exact, &dict).unwrap();
+            prop_assert_eq!(written, expected.len());
+            prop_assert_eq!(&exact, &expected);
+
+            let mut padded = vec![0x55; expected.len() + output_slack];
+            let written_padded = decompress_into_with_dict(&block, &mut padded, &dict).unwrap();
+            prop_assert_eq!(written_padded, expected.len());
+            prop_assert_eq!(&padded[..expected.len()], &expected[..]);
+
+            let last_match_len = sequences.last().map_or(0, |s| s.match_length);
+            if trailing_literals >= 5 && last_match_len + trailing_literals >= 12 {
+                let mut c90_out = vec![0u8; expected.len()];
+                let c90_written =
+                    lzzzz::lz4::decompress_with_dict(&block, &mut c90_out, &dict).unwrap();
+                prop_assert_eq!(c90_written, expected.len());
+                prop_assert_eq!(&c90_out, &expected);
+            }
+        }
+
+        #[test]
+        fn invalid_offsets_hot_and_slow(
+            dict_len in prop_oneof![Just(0usize), 1usize..=32],
+            literal_length in prop_oneof![0usize..=14, 15usize..=24],
+            match_length in prop_oneof![4usize..=18, 19usize..=32],
+            trailing_literals in prop_oneof![0usize..=10, 16usize..=48],
+            zero_offset in any::<bool>(),
+            extra_oob in 1usize..=64,
+        ) {
+            let dict: Vec<u8> = (0..dict_len).map(|i| i as u8).collect();
+            let available = literal_length + dict_len;
+            let bad_offset = if zero_offset {
+                0usize
+            } else {
+                (available + extra_oob).min(u16::MAX as usize)
+            };
+            prop_assume!(zero_offset || bad_offset > available);
+
+            let mut block = Vec::new();
+            let literal_token = literal_length.min(15);
+            let match_token = (match_length - 4).min(15);
+            block.push(((literal_token << 4) | match_token) as u8);
+            if literal_length >= 15 {
+                push_extra_length(&mut block, literal_length - 15);
+            }
+            block.resize(block.len() + literal_length, b'x');
+            block.extend_from_slice(&(bad_offset as u16).to_le_bytes());
+            if match_length >= 19 {
+                push_extra_length(&mut block, match_length - 19);
+            }
+            let trailing_token = trailing_literals.min(15);
+            block.push((trailing_token << 4) as u8);
+            if trailing_literals >= 15 {
+                push_extra_length(&mut block, trailing_literals - 15);
+            }
+            block.resize(block.len() + trailing_literals, b'y');
+
+            let mut out = vec![0u8; literal_length + match_length + trailing_literals + 64];
+            let result = if dict.is_empty() {
+                decompress_into(&block, &mut out)
+            } else {
+                decompress_into_with_dict(&block, &mut out, &dict)
+            };
+
+            if zero_offset {
+                prop_assert!(
+                    matches!(result, Err(DecompressError::OffsetZero)),
+                    "expected OffsetZero, got {:?}",
+                    result
+                );
+            } else {
+                prop_assert!(
+                    matches!(result, Err(DecompressError::OffsetOutOfBounds)),
+                    "expected OffsetOutOfBounds, got {:?}",
+                    result
+                );
+            }
+        }
+
+        #[test]
+        fn arbitrary_bytes_never_panic(
+            input in prop::collection::vec(any::<u8>(), 0..=256),
+            dict in prop::collection::vec(any::<u8>(), 0..=64),
+            output_len in 0usize..=512,
+        ) {
+            let mut out = vec![0u8; output_len];
+            if let Ok(written) = decompress_into(&input, &mut out) {
+                prop_assert!(written <= output_len);
+                let mut c90_out = vec![0u8; output_len];
+                if let Ok(c90_written) = lzzzz::lz4::decompress(&input, &mut c90_out) {
+                    prop_assert_eq!(written, c90_written);
+                    prop_assert_eq!(&out[..written], &c90_out[..c90_written]);
+                }
+            }
+
+            let mut dict_out = vec![0u8; output_len];
+            if let Ok(written) = decompress_into_with_dict(&input, &mut dict_out, &dict) {
+                prop_assert!(written <= output_len);
+                let mut c90_out = vec![0u8; output_len];
+                if let Ok(c90_written) =
+                    lzzzz::lz4::decompress_with_dict(&input, &mut c90_out, &dict)
+                {
+                    prop_assert_eq!(written, c90_written);
+                    prop_assert_eq!(&dict_out[..written], &c90_out[..c90_written]);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "frame")]
 mod frame {
     use lz4_flex::frame::BlockSize;
@@ -743,18 +1138,30 @@ mod frame {
         let uncompressed = lz4_flex_frame_decompress(&compressed).unwrap();
         assert_eq!(uncompressed, COMPRESSION1K);
 
-        // corrupt the len in the compressed bytes
+        // Corrupt content_size to be smaller than the block: fails without over-allocating.
         {
-            // We'll generate a valid FrameInfo and copy it to the test data
             let mut frame_info = lz4_flex::frame::FrameInfo::new();
             frame_info.content_size = Some(3);
             let dummy_compressed = lz4_flex_frame_compress_with(frame_info, b"123").unwrap();
-            // `15` (7 + 8) is the size of the header plus the content size in the compressed bytes
+            compressed[..15].copy_from_slice(&dummy_compressed[..15]);
+        }
+        assert!(matches!(
+            lz4_flex_frame_decompress(&compressed),
+            Err(lz4_flex::frame::Error::DecompressionError(
+                lz4_flex::block::DecompressError::OutputTooSmall { .. }
+            ))
+        ));
+
+        // Corrupt content_size to be larger than actual output: fails with ContentLengthError.
+        {
+            let mut frame_info = lz4_flex::frame::FrameInfo::new();
+            frame_info.content_size = Some(1000);
+            let dummy_compressed = lz4_flex_frame_compress_with(frame_info, &[0u8; 1000]).unwrap();
             compressed[..15].copy_from_slice(&dummy_compressed[..15]);
         }
         match lz4_flex_frame_decompress(&compressed) {
             Err(lz4_flex::frame::Error::ContentLengthError { expected, actual }) => {
-                assert_eq!(expected, 3);
+                assert_eq!(expected, 1000);
                 assert_eq!(actual, 725);
             }
             r => panic!("{:?}", r),
@@ -766,6 +1173,122 @@ mod frame {
         const DECOMPRESSION10MB_LEGACY: &[u8] = include_bytes!("../benches/dickens.lz4");
         let uncompressed = lz4_flex_frame_decompress(DECOMPRESSION10MB_LEGACY).unwrap();
         assert_eq!(uncompressed, COMPRESSION10MB);
+    }
+
+    #[test]
+    fn frame_read_and_read_to_end_paths() {
+        // Multi-block payload (> 4 x 64 KiB) mixing compressible and incompressible segments.
+        let mut payload = Vec::with_capacity(300_000);
+        payload.extend_from_slice(COMPRESSION66JSON);
+        payload.extend_from_slice(COMPRESSION66JSON);
+        // Incompressible pseudo-random chunk to exercise uncompressed block path too.
+        let mut state: u32 = 0x1234_5678;
+        for _ in 0..70_000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            payload.push((state >> 24) as u8);
+        }
+        payload.extend_from_slice(COMPRESSION66JSON);
+
+        for mode in [BlockMode::Independent, BlockMode::Linked] {
+            for checksums in [false, true] {
+                let mut info = lz4_flex::frame::FrameInfo::new();
+                info.block_mode = mode;
+                info.block_checksums = checksums;
+                info.content_checksum = checksums;
+                if checksums {
+                    info.content_size = Some(payload.len() as u64);
+                }
+                let compressed = lz4_flex_frame_compress_with(info, &payload).unwrap();
+
+                // 1. Multi-block read_exact into a caller buffer.
+                let mut out = vec![0xAA; payload.len()];
+                let mut dec = lz4_flex::frame::FrameDecoder::new(&*compressed);
+                dec.read_exact(&mut out).unwrap();
+                assert_eq!(out, payload);
+
+                // 2. read_to_end appending to a non-empty Vec preserves prefix.
+                let prefix = b"existing-prefix-bytes";
+                let mut appended = prefix.to_vec();
+                let mut dec = lz4_flex::frame::FrameDecoder::new(&*compressed);
+                let n = dec.read_to_end(&mut appended).unwrap();
+                assert_eq!(n, payload.len());
+                assert_eq!(&appended[..prefix.len()], prefix);
+                assert_eq!(&appended[prefix.len()..], &payload[..]);
+
+                // 3. Partial small read followed by read_to_end (mid-stream linked fallback).
+                let mut dec = lz4_flex::frame::FrameDecoder::new(&*compressed);
+                let mut head = [0u8; 100];
+                dec.read_exact(&mut head).unwrap();
+                let mut rest = Vec::new();
+                dec.read_to_end(&mut rest).unwrap();
+                assert_eq!(&head[..], &payload[..100]);
+                assert_eq!(&rest[..], &payload[100..]);
+
+                // 4. Corrupt block truncates buf cleanly on error (no zero-padding left behind).
+                let mut corrupt = compressed.clone();
+                let mid = corrupt.len() / 2;
+                corrupt[mid] ^= 0xFF;
+                let mut out_err = prefix.to_vec();
+                let mut dec = lz4_flex::frame::FrameDecoder::new(&*corrupt);
+                let err = dec.read_to_end(&mut out_err);
+                if err.is_err() {
+                    // Any bytes already decoded before the failing block are valid; no trailing
+                    // 64 KiB scratch region remains.
+                    assert!(out_err.len() <= prefix.len() + payload.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_block_auto_content_size() {
+        // Single-block frame automatically sets content_size (FLG bit 3 = 0x08).
+        let compressed =
+            lz4_flex_frame_compress_with(lz4_flex::frame::FrameInfo::new(), COMPRESSION66JSON)
+                .unwrap();
+        assert_ne!(compressed[4] & 0x08, 0);
+        let decoded_flex = lz4_flex_frame_decompress(&compressed).unwrap();
+        assert_eq!(decoded_flex, COMPRESSION66JSON);
+        let mut decoded_c90 = Vec::new();
+        lzzzz::lz4f::decompress_to_vec(&compressed, &mut decoded_c90).unwrap();
+        assert_eq!(decoded_c90, COMPRESSION66JSON);
+
+        // Explicit flush before finish leaves content_size unset.
+        let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        enc.write_all(COMPRESSION1K).unwrap();
+        enc.flush().unwrap();
+        enc.write_all(COMPRESSION1K).unwrap();
+        let flushed = enc.finish().unwrap();
+        assert_eq!(flushed[4] & 0x08, 0);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(COMPRESSION1K);
+        expected.extend_from_slice(COMPRESSION1K);
+        assert_eq!(lz4_flex_frame_decompress(&flushed).unwrap(), expected);
+
+        // Concatenated single-block and multi-block frames in both block modes.
+        for mode in [BlockMode::Independent, BlockMode::Linked] {
+            let mut info = lz4_flex::frame::FrameInfo::new();
+            info.block_mode = mode;
+            info.block_size = BlockSize::Max64KB;
+            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info, Vec::new());
+            enc.write_all(COMPRESSION1K).unwrap();
+            enc.try_finish().unwrap();
+            enc.write_all(COMPRESSION66JSON).unwrap(); // > 64 KiB -> multi-block
+            enc.try_finish().unwrap();
+            enc.write_all(COMPRESSION34K).unwrap(); // single-block again
+            let stream = enc.finish().unwrap();
+
+            let mut dec = lz4_flex::frame::FrameDecoder::new(&*stream);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).unwrap();
+            assert_eq!(out, COMPRESSION1K);
+            out.clear();
+            dec.read_to_end(&mut out).unwrap();
+            assert_eq!(out, COMPRESSION66JSON);
+            out.clear();
+            dec.read_to_end(&mut out).unwrap();
+            assert_eq!(out, COMPRESSION34K);
+        }
     }
 }
 

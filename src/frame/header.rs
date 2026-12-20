@@ -64,15 +64,11 @@ pub enum BlockSize {
 impl BlockSize {
     /// Try to find optimal size based on passed buffer length.
     pub(crate) fn from_buf_length(buf_len: usize) -> Self {
-        let mut blocksize = BlockSize::Max4MB;
-
-        for candidate in [BlockSize::Max256KB, BlockSize::Max64KB] {
-            if buf_len > candidate.get_size() {
-                return blocksize;
-            }
-            blocksize = candidate;
+        if buf_len > BlockSize::Max64KB.get_size() {
+            BlockSize::Max256KB
+        } else {
+            BlockSize::Max64KB
         }
-        BlockSize::Max64KB
     }
     pub(crate) fn get_size(&self) -> usize {
         match self {

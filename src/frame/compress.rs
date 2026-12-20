@@ -168,13 +168,19 @@ impl<W: io::Write> FrameEncoder<W> {
     /// Attempt to finish this output stream, flushing internal buffer and writing stream
     /// terminator.
     pub fn try_finish(&mut self) -> Result<(), Error> {
-        match self.flush() {
-            Ok(()) => {
+        if !self.is_frame_open {
+            if self.src_start != self.src_end {
+                // Single-block frame: total size is known before emitting the header.
+                self.write_header(Some((self.src_end - self.src_start) as u64))?;
+            } else if !self.data_to_frame_written {
                 // Empty input special case
                 // https://github.com/ouch-org/ouch/pull/163#discussion_r1108965151
-                if !self.is_frame_open && !self.data_to_frame_written {
-                    self.begin_frame(0)?;
-                }
+                self.prepare_frame(0);
+                self.write_header(None)?;
+            }
+        }
+        match self.flush() {
+            Ok(()) => {
                 // Already finished: do not write a second EndMark.
                 if self.is_frame_open {
                     self.end_frame()?;
@@ -229,18 +235,12 @@ impl<W: io::Write> FrameEncoder<W> {
         Ok(())
     }
 
-    /// Begin the frame by writing the frame header.
-    /// It'll also setup the encoder for compressing blocks for the the new frame.
-    fn begin_frame(&mut self, buf_len: usize) -> io::Result<()> {
-        self.is_frame_open = true;
+    /// Sets up buffers and resets per-frame state before buffering a new frame.
+    fn prepare_frame(&mut self, buf_len: usize) {
         if self.frame_info.block_size == BlockSize::Auto {
             self.frame_info.block_size = BlockSize::from_buf_length(buf_len);
         }
         self.init();
-        let mut frame_info_buffer = [0u8; MAX_FRAME_INFO_SIZE];
-        let size = self.frame_info.write(&mut frame_info_buffer)?;
-        self.w.write_all(&frame_info_buffer[..size])?;
-
         if self.content_len != 0 {
             // This is the second or later frame for this Encoder,
             // reset compressor state for the new frame.
@@ -253,13 +253,25 @@ impl<W: io::Write> FrameEncoder<W> {
             self.content_hasher = XxHash32::with_seed(0);
             self.compression_table.clear();
         }
+    }
+
+    /// Writes the frame header and marks the frame open.
+    fn write_header(&mut self, content_size: Option<u64>) -> io::Result<()> {
+        let mut header_info = self.frame_info.clone();
+        header_info.content_size = header_info.content_size.or(content_size);
+        let mut frame_info_buffer = [0u8; MAX_FRAME_INFO_SIZE];
+        let size = header_info.write(&mut frame_info_buffer)?;
+        self.w.write_all(&frame_info_buffer[..size])?;
+        self.is_frame_open = true;
         Ok(())
     }
 
     /// Consumes the src contents between src_start and src_end,
     /// which shouldn't exceed the max block size.
     fn write_block(&mut self) -> io::Result<()> {
-        debug_assert!(self.is_frame_open);
+        if !self.is_frame_open {
+            self.write_header(None)?;
+        }
         let max_block_size = self.frame_info.block_size.get_size();
         debug_assert!(self.src_end - self.src_start <= max_block_size);
 
@@ -368,8 +380,8 @@ impl<W: io::Write> FrameEncoder<W> {
 
 impl<W: io::Write> io::Write for FrameEncoder<W> {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
-        if !self.is_frame_open && !buf.is_empty() {
-            self.begin_frame(buf.len())?;
+        if !self.is_frame_open && self.src_start == self.src_end && !buf.is_empty() {
+            self.prepare_frame(buf.len());
         }
         let buf_len = buf.len();
         while !buf.is_empty() {
