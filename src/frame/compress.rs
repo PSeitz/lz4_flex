@@ -87,6 +87,38 @@ pub struct FrameEncoder<W: io::Write> {
     data_to_frame_written: bool,
     /// The frame information to be used in this encoder.
     frame_info: FrameInfo,
+    /// Output that the underlying writer hasn't accepted yet, e.g. because it
+    /// returned `WouldBlock`. It is written before anything else.
+    pending: Pending,
+    /// Set while `try_finish` is in progress and hasn't completed because of a
+    /// writer error. The header may already contain the content size, so a
+    /// following `write` finishes the frame first and starts a new one.
+    finish_pending: bool,
+}
+
+/// A write to the underlying writer that hasn't completed yet.
+enum Pending {
+    None,
+    /// Frame header.
+    Header {
+        buf: [u8; MAX_FRAME_INFO_SIZE],
+        len: usize,
+        written: usize,
+    },
+    /// Block header, block data (compressed in `dst`, or `src` if uncompressed) and
+    /// optional block checksum. `written` counts from the start of the block header.
+    Block {
+        info: [u8; BLOCK_INFO_SIZE],
+        uncompressed: bool,
+        data_len: usize,
+        checksum: Option<[u8; 4]>,
+        written: usize,
+    },
+    /// End mark and optional content checksum, `written` counted from the start of the end mark.
+    End {
+        checksum: Option<[u8; 4]>,
+        written: usize,
+    },
 }
 
 impl<W: io::Write> FrameEncoder<W> {
@@ -141,6 +173,8 @@ impl<W: io::Write> FrameEncoder<W> {
             is_frame_open: false,
             data_to_frame_written: false,
             frame_info,
+            pending: Pending::None,
+            finish_pending: false,
             src_start: 0,
             src_end: 0,
             ext_dict_offset: 0,
@@ -168,6 +202,26 @@ impl<W: io::Write> FrameEncoder<W> {
     /// Attempt to finish this output stream, flushing internal buffer and writing stream
     /// terminator.
     pub fn try_finish(&mut self) -> Result<(), Error> {
+        match self.finish_frame() {
+            Err(Error::IoError(err)) => {
+                self.finish_pending = true;
+                Err(Error::IoError(err))
+            }
+            result => {
+                self.finish_pending = false;
+                result
+            }
+        }
+    }
+
+    fn finish_frame(&mut self) -> Result<(), Error> {
+        // Resume output left over from an earlier failed write. A block that is
+        // completed here still has to go through the usual bookkeeping.
+        if let Pending::Block { .. } = self.pending {
+            self.write_block()?;
+        } else {
+            self.write_pending()?;
+        }
         if !self.is_frame_open {
             if self.src_start != self.src_end {
                 // Single-block frame: total size is known before emitting the header.
@@ -214,7 +268,6 @@ impl<W: io::Write> FrameEncoder<W> {
     /// Closes the frame by writing the end marker.
     fn end_frame(&mut self) -> Result<(), Error> {
         debug_assert!(self.is_frame_open);
-        self.is_frame_open = false;
         if let Some(expected) = self.frame_info.content_size {
             if expected != self.content_len {
                 return Err(Error::ContentLengthError {
@@ -224,15 +277,112 @@ impl<W: io::Write> FrameEncoder<W> {
             }
         }
 
-        let mut block_info_buffer = [0u8; BLOCK_INFO_SIZE];
-        BlockInfo::EndMark.write(&mut block_info_buffer[..])?;
-        self.w.write_all(&block_info_buffer[..])?;
-        if self.frame_info.content_checksum {
-            let content_checksum = self.content_hasher.finish() as u32;
-            self.w.write_all(&content_checksum.to_le_bytes())?;
-        }
+        let checksum = if self.frame_info.content_checksum {
+            Some((self.content_hasher.finish() as u32).to_le_bytes())
+        } else {
+            None
+        };
+        self.pending = Pending::End {
+            checksum,
+            written: 0,
+        };
+        Ok(self.write_pending()?)
+    }
 
-        Ok(())
+    /// Writes the remaining pending output, if any.
+    fn write_pending(&mut self) -> io::Result<()> {
+        // Small buffers are copied out so `self.w` can be borrowed mutably.
+        let mut small = [0u8; MAX_FRAME_INFO_SIZE];
+        loop {
+            let (result, len) = match &self.pending {
+                Pending::None => return Ok(()),
+                Pending::Header { buf, len, written } => {
+                    small[..*len].copy_from_slice(&buf[..*len]);
+                    (self.w.write(&small[*written..*len]), *len)
+                }
+                Pending::End { checksum, written } => {
+                    let written = *written;
+                    let mut len = BLOCK_INFO_SIZE;
+                    BlockInfo::EndMark.write(&mut small[..BLOCK_INFO_SIZE])?;
+                    if let Some(checksum) = checksum {
+                        small[len..len + 4].copy_from_slice(checksum);
+                        len += 4;
+                    }
+                    if written >= len {
+                        (Ok(0), len)
+                    } else {
+                        (self.w.write(&small[written..len]), len)
+                    }
+                }
+                Pending::Block {
+                    info,
+                    uncompressed,
+                    data_len,
+                    checksum,
+                    written,
+                } => {
+                    let (uncompressed, data_len, written) = (*uncompressed, *data_len, *written);
+                    let data_end = BLOCK_INFO_SIZE + data_len;
+                    let mut len = data_end;
+                    small[..BLOCK_INFO_SIZE].copy_from_slice(info);
+                    if let Some(checksum) = checksum {
+                        small[BLOCK_INFO_SIZE..BLOCK_INFO_SIZE + 4].copy_from_slice(checksum);
+                        len += 4;
+                    }
+                    let result = if written < BLOCK_INFO_SIZE {
+                        self.w.write(&small[written..BLOCK_INFO_SIZE])
+                    } else if written < data_end {
+                        let start = written - BLOCK_INFO_SIZE;
+                        if uncompressed {
+                            self.w
+                                .write(&self.src[self.src_start + start..self.src_end])
+                        } else {
+                            self.w.write(&self.dst[start..data_len])
+                        }
+                    } else if written < len {
+                        let start = BLOCK_INFO_SIZE + written - data_end;
+                        self.w.write(&small[start..start + len - written])
+                    } else {
+                        Ok(0)
+                    };
+                    (result, len)
+                }
+            };
+            let n = match result {
+                Ok(0) if matches!(&self.pending, Pending::End { written, .. } | Pending::Block { written, .. } if *written >= len) => {
+                    0
+                }
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            let done = match &mut self.pending {
+                Pending::Header { len, written, .. } => {
+                    *written += n;
+                    let done = *written == *len;
+                    if done {
+                        self.is_frame_open = true;
+                    }
+                    done
+                }
+                Pending::End { written, .. } | Pending::Block { written, .. } => {
+                    *written += n;
+                    *written == len
+                }
+                Pending::None => unreachable!(),
+            };
+            if done {
+                if matches!(self.pending, Pending::End { .. }) {
+                    self.is_frame_open = false;
+                    self.data_to_frame_written = true;
+                }
+                if !matches!(self.pending, Pending::Block { .. }) {
+                    self.pending = Pending::None;
+                }
+                return Ok(());
+            }
+        }
     }
 
     /// Sets up buffers and resets per-frame state before buffering a new frame.
@@ -261,17 +411,43 @@ impl<W: io::Write> FrameEncoder<W> {
         header_info.content_size = header_info.content_size.or(content_size);
         let mut frame_info_buffer = [0u8; MAX_FRAME_INFO_SIZE];
         let size = header_info.write(&mut frame_info_buffer)?;
-        self.w.write_all(&frame_info_buffer[..size])?;
-        self.is_frame_open = true;
-        Ok(())
+        self.pending = Pending::Header {
+            buf: frame_info_buffer,
+            len: size,
+            written: 0,
+        };
+        self.write_pending()
     }
 
     /// Consumes the src contents between src_start and src_end,
     /// which shouldn't exceed the max block size.
     fn write_block(&mut self) -> io::Result<()> {
+        if let Pending::Header { .. } = self.pending {
+            self.write_pending()?;
+        }
         if !self.is_frame_open {
             self.write_header(None)?;
         }
+        if let Pending::Block { .. } = self.pending {
+            // Finish the block whose output was only partially written before.
+            self.write_pending()?;
+        } else {
+            self.compress_block()?;
+            self.write_pending()?;
+        }
+        self.pending = Pending::None;
+
+        // Content checksum, if applicable
+        let src = &self.src[self.src_start..self.src_end];
+        if self.frame_info.content_checksum {
+            self.content_hasher.write(src);
+        }
+        self.finish_block();
+        Ok(())
+    }
+
+    /// Compresses the buffered input and queues the block for writing.
+    fn compress_block(&mut self) -> Result<(), Error> {
         let max_block_size = self.frame_info.block_size.get_size();
         debug_assert!(self.src_end - self.src_start <= max_block_size);
 
@@ -313,21 +489,27 @@ impl<W: io::Write> FrameEncoder<W> {
         };
 
         // Write the (un)compressed block to the writer and the block checksum (if applicable).
-        let mut block_info_buffer = [0u8; BLOCK_INFO_SIZE];
-        block_info.write(&mut block_info_buffer[..])?;
-        self.w.write_all(&block_info_buffer[..])?;
-        self.w.write_all(block_data)?;
-        if self.frame_info.block_checksums {
-            let block_checksum = XxHash32::oneshot(0, block_data);
-            self.w.write_all(&block_checksum.to_le_bytes())?;
-        }
+        let mut info = [0u8; BLOCK_INFO_SIZE];
+        block_info.write(&mut info[..])?;
+        let checksum = if self.frame_info.block_checksums {
+            Some(XxHash32::oneshot(0, block_data).to_le_bytes())
+        } else {
+            None
+        };
+        self.pending = Pending::Block {
+            info,
+            uncompressed: matches!(block_info, BlockInfo::Uncompressed(_)),
+            data_len: block_data.len(),
+            checksum,
+            written: 0,
+        };
+        Ok(())
+    }
 
-        // Content checksum, if applicable
-        if self.frame_info.content_checksum {
-            self.content_hasher.write(src);
-        }
-
-        // Buffer and offsets maintenance
+    /// Buffer and offsets maintenance after a block has been written.
+    fn finish_block(&mut self) {
+        let max_block_size = self.frame_info.block_size.get_size();
+        let src = &self.src[self.src_start..self.src_end];
         self.content_len += src.len() as u64;
         self.src_start += src.len();
         debug_assert_eq!(self.src_start, self.src_end);
@@ -374,12 +556,19 @@ impl<W: io::Write> FrameEncoder<W> {
         }
         debug_assert!(self.src_start <= self.src_end);
         debug_assert!(self.src_start + max_block_size <= self.src.capacity());
-        Ok(())
     }
 }
 
 impl<W: io::Write> io::Write for FrameEncoder<W> {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        if self.finish_pending && !buf.is_empty() {
+            self.try_finish()?;
+        }
+        // Finish output left over from an earlier failed write first.
+        match self.pending {
+            Pending::Block { .. } => self.write_block()?,
+            _ => self.write_pending()?,
+        }
         if !self.is_frame_open && self.src_start == self.src_end && !buf.is_empty() {
             self.prepare_frame(buf.len());
         }
@@ -389,7 +578,12 @@ impl<W: io::Write> io::Write for FrameEncoder<W> {
             let max_fill_len = self.frame_info.block_size.get_size() - src_filled;
             if max_fill_len == 0 {
                 // make space by writing next block
-                self.write_block()?;
+                if let Err(err) = self.write_block() {
+                    // Bytes already copied from `buf` are buffered; only report the
+                    // error if nothing was taken from `buf`.
+                    let consumed = buf_len - buf.len();
+                    return if consumed > 0 { Ok(consumed) } else { Err(err) };
+                }
                 debug_assert_eq!(self.src_end, self.src_start);
                 continue;
             }
@@ -403,6 +597,11 @@ impl<W: io::Write> io::Write for FrameEncoder<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if let Pending::Block { .. } = self.pending {
+            self.write_block()?;
+        } else {
+            self.write_pending()?;
+        }
         if self.src_start != self.src_end {
             self.write_block()?;
         }
