@@ -115,16 +115,10 @@ impl<R: io::Read> FrameDecoder<R> {
         if u32::from_le_bytes(buffer[0..MAGIC_NUMBER_SIZE].try_into().unwrap())
             != LZ4F_LEGACY_MAGIC_NUMBER
         {
-            match read_retry(
-                &mut self.r,
-                &mut buffer[MAGIC_NUMBER_SIZE..MIN_FRAME_INFO_SIZE],
-            )? {
-                0 => return Ok(0),
-                MIN_FRAME_INFO_SIZE => (),
-                read => self
-                    .r
-                    .read_exact(&mut buffer[MAGIC_NUMBER_SIZE + read..MIN_FRAME_INFO_SIZE])?,
-            }
+            // The magic number is already there, so the input ending inside the
+            // rest of the frame header means the frame is truncated.
+            self.r
+                .read_exact(&mut buffer[MAGIC_NUMBER_SIZE..MIN_FRAME_INFO_SIZE])?;
         }
         let required = FrameInfo::read_size(&buffer[..MIN_FRAME_INFO_SIZE])?;
         if required != MIN_FRAME_INFO_SIZE && required != MAGIC_NUMBER_SIZE {
@@ -151,11 +145,26 @@ impl<R: io::Read> FrameDecoder<R> {
 
     fn read_next_block_info(&mut self) -> io::Result<Option<DataBlock>> {
         let mut buffer = [0u8; 4];
-        if let Err(err) = self.r.read_exact(&mut buffer) {
-            if err.kind() == ErrorKind::UnexpectedEof {
+        // The input ending here means the frame was cut before its end mark and
+        // checksum, so report it as a truncation instead of a clean end of stream.
+        // Legacy frames have no end mark: there the end of the input ends the frame.
+        let read = read_retry(&mut self.r, &mut buffer)?;
+        if read == 0 {
+            if self
+                .current_frame_info
+                .as_ref()
+                .is_some_and(|frame_info| frame_info.legacy_frame)
+            {
+                self.current_frame_info = None;
                 return Ok(None);
             }
-            return Err(err);
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        if read < buffer.len() {
+            self.r.read_exact(&mut buffer[read..])?;
         }
         match BlockInfo::read(&buffer)? {
             BlockInfo::Uncompressed(len) => Ok(Some(DataBlock {
