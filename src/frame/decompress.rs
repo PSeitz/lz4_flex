@@ -145,26 +145,18 @@ impl<R: io::Read> FrameDecoder<R> {
 
     fn read_next_block_info(&mut self) -> io::Result<Option<DataBlock>> {
         let mut buffer = [0u8; 4];
-        // The input ending here means the frame was cut before its end mark and
-        // checksum, so report it as a truncation instead of a clean end of stream.
-        // Legacy frames have no end mark: there the end of the input ends the frame.
-        let read = read_retry(&mut self.r, &mut buffer)?;
-        if read == 0 {
-            if self
-                .current_frame_info
-                .as_ref()
-                .is_some_and(|frame_info| frame_info.legacy_frame)
-            {
+        if self.current_frame_info.as_ref().unwrap().legacy_frame {
+            // Legacy frames have no end mark: EOF at a block boundary ends the frame.
+            let read = read_retry(&mut self.r, &mut buffer)?;
+            if read == 0 {
                 self.current_frame_info = None;
                 return Ok(None);
             }
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "failed to fill whole buffer",
-            ));
-        }
-        if read < buffer.len() {
-            self.r.read_exact(&mut buffer[read..])?;
+            if read < buffer.len() {
+                self.r.read_exact(&mut buffer[read..])?;
+            }
+        } else {
+            self.r.read_exact(&mut buffer)?;
         }
         match BlockInfo::read(&buffer)? {
             BlockInfo::Uncompressed(len) => Ok(Some(DataBlock {
