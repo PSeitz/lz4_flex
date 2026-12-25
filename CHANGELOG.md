@@ -1,3 +1,44 @@
+1.0.0 (2026-12-25)
+==================
+### Breaking Changes
+- Remove all `unsafe` code and enable `#![forbid(unsafe_code)]` crate-wide. Removed the `safe-decode`, `safe-encode`, and `checked-decode` feature flags [#265](https://github.com/PSeitz/lz4_flex/pull/265), [#266](https://github.com/PSeitz/lz4_flex/pull/266)
+```
+Both block and frame compression and decompression now always run in 100% safe Rust.
+Users enabling or disabling `safe-decode`, `safe-encode`, or `checked-decode` in
+`Cargo.toml` should remove those feature flags.
+```
+- Remove crate-root block re-exports deprecated since `0.11.0` (`compress`, `compress_into`, `compress_prepend_size`, `decompress`, `decompress_into`, `decompress_size_prepended`); use `lz4_flex::block::*` instead [#273](https://github.com/PSeitz/lz4_flex/pull/273)
+- Mark `BlockSize::Max8MB` as `#[non_exhaustive]` [#234](https://github.com/PSeitz/lz4_flex/pull/234) (thanks @teddytennant)
+```
+8MB blocks only exist in the legacy frame format, which lz4_flex reads but never
+writes. Downstream code can no longer construct `BlockSize::Max8MB`, must match it
+as `BlockSize::Max8MB { .. }`, and cannot cast `BlockSize` directly to `u8`.
+```
+- Reject prepended uncompressed sizes larger than the input can decompress to (`255 * rest.len()`) with `DecompressError::UncompressedSizeTooLarge` [#240](https://github.com/PSeitz/lz4_flex/pull/240) (thanks @mrx8)
+```
+Prevents `decompress_size_prepended` from attempting up to a 4 GiB allocation on
+corrupt or untrusted input. `uncompressed_size` now enforces this bound as well.
+```
+
+### Performance
+- Optimize safe block decompression and remove the unsafe decoder, matching or beating C `liblz4` (`lzzzz`) on x86_64 and ARM64 [#265](https://github.com/PSeitz/lz4_flex/pull/265), [#269](https://github.com/PSeitz/lz4_flex/pull/269)
+- Optimize safe block compression (5-byte hash for 16-bit hash tables, faster match extension, consecutive-match fast path), matching or beating C `liblz4` [#266](https://github.com/PSeitz/lz4_flex/pull/266)
+- Optimize `FrameDecoder::read_to_end` to decode directly into the destination buffer, emit `content_size` for single-block frames in `FrameEncoder`, and cap `BlockSize::Auto` at `Max256KB` [#269](https://github.com/PSeitz/lz4_flex/pull/269)
+- Optimize `FrameEncoder` compression with lazy buffer allocation, direct full-block writes from caller slices, and faster `Independent` and prefix-only `Linked` compression paths [#271](https://github.com/PSeitz/lz4_flex/pull/271)
+
+### Fixes
+- Fix `FrameDecoder::read_to_string` failing on multi-byte UTF-8 sequences split across block boundaries and leaving partial bytes in the buffer on error [#260](https://github.com/PSeitz/lz4_flex/pull/260) (thanks @riha-dev)
+- Return `io::ErrorKind::UnexpectedEof` for frames truncated inside the header or at a block boundary before the end mark [#272](https://github.com/PSeitz/lz4_flex/pull/272) (thanks @gyy147852qq-boop), [#274](https://github.com/PSeitz/lz4_flex/pull/274)
+- Allow legacy frame blocks up to `LZ4_COMPRESSBOUND` [#243](https://github.com/PSeitz/lz4_flex/pull/243) (thanks @youdie006)
+- Reject zero-size uncompressed blocks in `BlockInfo::read` and `BlockInfo::write` [#255](https://github.com/PSeitz/lz4_flex/pull/255) (thanks @riha-dev)
+- Fix panic on a second `try_finish` of an empty frame [#237](https://github.com/PSeitz/lz4_flex/pull/237) (thanks @teddytennant)
+- Retry `io::ErrorKind::Interrupted` in `FrameDecoder` reads and `read_to_end` [#269](https://github.com/PSeitz/lz4_flex/pull/269)
+- Mark `FrameEncoder` open only after writing the frame header succeeds [#269](https://github.com/PSeitz/lz4_flex/pull/269)
+
+### Other
+- Update `twox-hash` to `2.1.3` [#235](https://github.com/PSeitz/lz4_flex/pull/235) (thanks @luk1337)
+- Remove redundant casts [#231](https://github.com/PSeitz/lz4_flex/pull/231) (thanks @FranciscoTGouveia)
+
 0.14.2 (2026-11-14)
 ==================
 ### Fixes

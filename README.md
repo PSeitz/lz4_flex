@@ -59,7 +59,7 @@ AWS Graviton4 (ARM64, Neoverse-V2), rustc 1.100.0, Linux
 Both compression and decompression always use safe Rust.
 
 ```toml
-lz4_flex = { version = "0.15" }
+lz4_flex = { version = "1.0" }
 ```
 
 ### Block Format
@@ -88,29 +88,35 @@ either placed on the stack (8-16KB depending on input size) or provided by the c
 `compress_into_with_table`.
 
 ## Benchmarks
-The benchmark is run with criterion, the test files are in the benches folder.
+The benchmark is run with [binggan](https://crates.io/crates/binggan) (`cargo bench --bench binggan_bench`), and the test files are in the `benches` folder.
 
-Currently 4 implementations are compared, this one, [lz-fear](https://github.com/main--/rust-lz-fear), the [c version via rust bindings](https://crates.io/crates/lzzzz) and [snappy](https://github.com/burntsushi/rust-snappy).
+Currently 4 implementations are compared: this crate, [lz-fear](https://github.com/main--/rust-lz-fear), the [C version via Rust bindings](https://crates.io/crates/lzzzz), and [snappy](https://github.com/burntsushi/rust-snappy).
 
 - lz4_cpp: https://crates.io/crates/lzzzz
 - lz-fear: https://github.com/main--/rust-lz-fear
-- snap: https://github.com/burntsushi/rust-snappy 
+- snap: https://github.com/burntsushi/rust-snappy
 
-Tested on AMD Ryzen 7 5900HX, rustc 1.69.0 (84c898d65 2023-04-16), Manjaro, CPU Boost Disabled, CPU 3GHZ
+### Frame Format (default block sizes, median, rustc 1.100.0, lzzzz 2.0.0, Linux)
 
-### Results v0.11.0 02-06-2023 (safe-decode and safe-encode off)
-`cargo bench --no-default-features`
+AMD EPYC 9R45 (x86_64, Zen 5)
 
-![Compress](./compress_bench.svg)
+| Dataset | lz4_flex indep (comp / decomp) | lzzzz indep (comp / decomp) | lz4_flex linked (comp / decomp) | lzzzz linked (comp / decomp) |
+|---|---|---|---|---|
+| 1k | 0.86 GB/s / 4.71 GB/s | 0.67 GB/s / 0.86 GB/s | 0.86 GB/s / 4.68 GB/s | 0.62 GB/s / 0.89 GB/s |
+| dickens | 0.54 GB/s / 1.80 GB/s | 0.41 GB/s / 1.58 GB/s | 0.53 GB/s / 1.80 GB/s | 0.50 GB/s / 1.76 GB/s |
+| hdfs | 2.31 GB/s / 3.60 GB/s | 2.91 GB/s / 3.44 GB/s | 2.13 GB/s / 3.60 GB/s | 2.17 GB/s / 3.43 GB/s |
+| reymont | 0.52 GB/s / 2.35 GB/s | 0.61 GB/s / 2.15 GB/s | 0.52 GB/s / 2.34 GB/s | 0.53 GB/s / 2.39 GB/s |
+| xml | 1.13 GB/s / 2.48 GB/s | 1.13 GB/s / 2.51 GB/s | 1.11 GB/s / 2.49 GB/s | 1.11 GB/s / 2.56 GB/s |
 
-![Decompress](./decompress_bench.svg)
+AWS Graviton4 (ARM64, Neoverse-V2)
 
-### Results v0.11.0 02-06-2023 (safe-decode and safe-encode on)
-`cargo bench`
-
-![Compress](./compress_bench_safe.svg)
-
-![Decompress](./decompress_bench_safe.svg)
+| Dataset | lz4_flex indep (comp / decomp) | lzzzz indep (comp / decomp) | lz4_flex linked (comp / decomp) | lzzzz linked (comp / decomp) |
+|---|---|---|---|---|
+| 1k | 0.56 GB/s / 2.88 GB/s | 0.46 GB/s / 0.57 GB/s | 0.56 GB/s / 2.88 GB/s | 0.46 GB/s / 0.59 GB/s |
+| dickens | 0.42 GB/s / 1.10 GB/s | 0.31 GB/s / 0.89 GB/s | 0.42 GB/s / 1.10 GB/s | 0.38 GB/s / 1.02 GB/s |
+| hdfs | 1.89 GB/s / 2.53 GB/s | 2.27 GB/s / 2.23 GB/s | 1.76 GB/s / 2.55 GB/s | 1.88 GB/s / 2.22 GB/s |
+| reymont | 0.43 GB/s / 1.50 GB/s | 0.46 GB/s / 1.21 GB/s | 0.43 GB/s / 1.50 GB/s | 0.44 GB/s / 1.36 GB/s |
+| xml | 0.94 GB/s / 1.75 GB/s | 0.90 GB/s / 1.58 GB/s | 0.92 GB/s / 1.75 GB/s | 0.94 GB/s / 1.66 GB/s |
 
 ## Fuzzer
 This fuzz target generates corrupted data for the decompressor:\
@@ -132,6 +138,12 @@ This fuzz target asserts compression with cpp and decompression with lz4_flex re
 
 ## TODO
 - High compression
+
+## Migrate from 0.14 to 1.0
+- Remove the `safe-decode`, `safe-encode`, and `checked-decode` feature flags if you specified them in `Cargo.toml` (the crate now forbids `unsafe` code unconditionally).
+- Replace crate-root block imports (`lz4_flex::compress`, `lz4_flex::decompress`, etc., deprecated since `0.11.0`) with `lz4_flex::block::*`.
+- If you match on `frame::BlockSize`, update `BlockSize::Max8MB` patterns to `BlockSize::Max8MB { .. }` (it is now `#[non_exhaustive]`).
+- `block::uncompressed_size` and `block::decompress_size_prepended*` now return `DecompressError::UncompressedSizeTooLarge` if the 4-byte size prefix exceeds `255 * rest.len()`.
 
 ## Migrate from v0.10 to v0.11.1
 To migrate, just remove the `checked-decode` feature flag if you used it.
