@@ -1009,7 +1009,7 @@ mod proptest_decompress {
 
 #[cfg(feature = "frame")]
 mod frame {
-    use lz4_flex::frame::BlockSize;
+    use lz4_flex::frame::{BlockSize, Error, FrameEncoder, FrameInfo};
 
     use super::*;
     use std::io::{Read, Write};
@@ -1045,6 +1045,42 @@ mod frame {
         let mut uncompressed = Vec::new();
         dec.read_to_end(&mut uncompressed).unwrap();
         assert_eq!(&*uncompressed, b"");
+    }
+
+    #[test]
+    fn read_to_string_character_across_blocks() {
+        // The two bytes of 'é' end up in different blocks.
+        let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        enc.write_all(b"abc").unwrap();
+        enc.flush().unwrap();
+        enc.write_all(&[0xC3]).unwrap();
+        enc.flush().unwrap();
+        enc.write_all(&[0xA9]).unwrap();
+        enc.write_all(b"def").unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut text = String::new();
+        let read = lz4_flex::frame::FrameDecoder::new(&*compressed)
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "abc\u{e9}def");
+        assert_eq!(read, text.len());
+    }
+
+    #[test]
+    fn read_to_string_keeps_buf_on_invalid_utf8() {
+        let mut enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        enc.write_all(b"abc").unwrap();
+        enc.flush().unwrap();
+        enc.write_all(&[0xFF]).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut text = String::from("kept");
+        let err = lz4_flex::frame::FrameDecoder::new(&*compressed)
+            .read_to_string(&mut text)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(text, "kept");
     }
 
     #[test]
@@ -1291,21 +1327,95 @@ mod frame {
         }
     }
 
-    /// Writer that fails with `WouldBlock` on some calls and accepts at most `max` bytes per call.
-    struct FlakyWriter {
-        out: Vec<u8>,
-        calls: usize,
-        fail_at: usize,
-        max: usize,
+    #[test]
+    fn frame_encoder_direct_and_mixed_writes() {
+        // Direct write(&[]) on a fresh encoder (BlockSize::Auto) must return Ok(0), not panic.
+        let mut empty_enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        assert_eq!(empty_enc.write(&[]).unwrap(), 0);
+        assert_eq!(
+            lz4_flex_frame_decompress(&empty_enc.finish().unwrap()).unwrap(),
+            b""
+        );
+
+        let mut payload = Vec::with_capacity(260_000);
+        payload.extend_from_slice(COMPRESSION66JSON);
+        payload.extend_from_slice(COMPRESSION66JSON);
+        let mut state: u32 = 0xCAFE_BABE;
+        for _ in 0..70_000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            payload.push((state >> 24) as u8);
+        }
+        payload.extend_from_slice(COMPRESSION66JSON);
+
+        let verify = |compressed: &[u8], expected: &[u8]| {
+            assert_eq!(lz4_flex_frame_decompress(compressed).unwrap(), expected);
+            let mut decoded_c90 = Vec::new();
+            lzzzz::lz4f::decompress_to_vec(compressed, &mut decoded_c90).unwrap();
+            assert_eq!(decoded_c90, expected);
+        };
+
+        for mode in [BlockMode::Independent, BlockMode::Linked] {
+            let mut info = lz4_flex::frame::FrameInfo::new();
+            info.block_mode = mode;
+            info.block_size = BlockSize::Max64KB;
+            info.block_checksums = true;
+            info.content_checksum = true;
+
+            // Exact multiples and short tails (< LZ4_MIN_LENGTH and == LZ4_MIN_LENGTH).
+            for len in [65_536, 131_072, 196_613, 196_621, payload.len()] {
+                let slice = &payload[..len];
+                let compressed = lz4_flex_frame_compress_with(info.clone(), slice).unwrap();
+                verify(&compressed, slice);
+            }
+
+            // Direct write -> flush -> small write -> large write (exercises prefix + ext_dict wrap).
+            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info.clone(), Vec::new());
+            enc.write_all(&payload[..140_000]).unwrap();
+            enc.flush().unwrap();
+            enc.write_all(&payload[140_000..150_000]).unwrap();
+            enc.write_all(&payload[150_000..]).unwrap();
+            let compressed = enc.finish().unwrap();
+            verify(&compressed, &payload);
+
+            // Repeated small and mixed-size flushes (below and above the Independent clear threshold).
+            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info.clone(), Vec::new());
+            let mut offset = 0;
+            for chunk_len in [5, 128, 256, 512, 1024, 4096, 8192, 128, 256, 4095, 4096, 64] {
+                enc.write_all(&payload[offset..offset + chunk_len]).unwrap();
+                enc.flush().unwrap();
+                offset += chunk_len;
+            }
+            let compressed = enc.finish().unwrap();
+            verify(&compressed, &payload[..offset]);
+
+            // Concatenated multi-block frames on one encoder.
+            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info.clone(), Vec::new());
+            enc.write_all(&payload[..150_000]).unwrap();
+            enc.try_finish().unwrap();
+            enc.write_all(&payload[100_000..]).unwrap();
+            let stream = enc.finish().unwrap();
+            let mut dec = lz4_flex::frame::FrameDecoder::new(&*stream);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).unwrap();
+            assert_eq!(out, &payload[..150_000]);
+            out.clear();
+            dec.read_to_end(&mut out).unwrap();
+            assert_eq!(out, &payload[100_000..]);
+        }
     }
 
-    impl Write for FlakyWriter {
+    /// Accept short writes up to an absolute byte offset, then block until the limit is raised.
+    struct LimitedWriter {
+        out: Vec<u8>,
+        limit: usize,
+    }
+
+    impl Write for LimitedWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.calls += 1;
-            if self.calls == self.fail_at {
+            let n = buf.len().min(self.limit - self.out.len());
+            if n == 0 {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
-            let n = buf.len().min(self.max);
             self.out.extend_from_slice(&buf[..n]);
             Ok(n)
         }
@@ -1315,62 +1425,130 @@ mod frame {
         }
     }
 
-    fn decode_frame(data: &[u8]) -> Vec<u8> {
-        let mut decoded = Vec::new();
-        lz4_flex::frame::FrameDecoder::new(data)
-            .read_to_end(&mut decoded)
-            .unwrap();
-        decoded
+    #[test]
+    fn retry_after_writer_error() {
+        let info = FrameInfo::new()
+            .block_checksums(true)
+            .content_checksum(true);
+        for data in [b"".as_slice(), b"hello", &[42; 1024]] {
+            let expected = lz4_flex_frame_compress_with(info.clone(), data).unwrap();
+            // Stop at every byte of the header, raw/compressed block, checksums and end mark.
+            for limit in 0..expected.len() {
+                let writer = LimitedWriter {
+                    out: Vec::new(),
+                    limit,
+                };
+                let mut enc = FrameEncoder::with_frame_info(info.clone(), writer);
+                enc.write_all(data).unwrap();
+                for stop in [limit, (limit + 1).min(expected.len() - 1)] {
+                    enc.get_mut().limit = stop;
+                    assert!(matches!(
+                        enc.try_finish(),
+                        Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::WouldBlock
+                    ));
+                    assert_eq!(enc.get_ref().out, expected[..stop]);
+                }
+                enc.get_mut().limit = usize::MAX;
+                enc.try_finish().unwrap();
+                assert_eq!(enc.finish().unwrap().out, expected);
+            }
+        }
     }
 
     #[test]
-    fn retry_after_writer_error() {
-        let data = &COMPRESSION34K[..5000];
-        for max in [1, 3, usize::MAX] {
-            for fail_at in 1..40 {
-                let writer = FlakyWriter {
-                    out: Vec::new(),
-                    calls: 0,
-                    fail_at,
-                    max,
-                };
-                let mut info = lz4_flex::frame::FrameInfo::new();
-                info.block_checksums = true;
-                info.content_checksum = true;
-                let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info, writer);
+    fn write_after_failed_finish_starts_a_new_frame() {
+        let first = lz4_flex_frame_compress_with(FrameInfo::new(), b"first").unwrap();
+        let second = lz4_flex_frame_compress_with(FrameInfo::new(), b"second").unwrap();
+        for limit in 0..first.len() {
+            let writer = LimitedWriter {
+                out: Vec::new(),
+                limit,
+            };
+            let mut enc = FrameEncoder::new(writer);
+            enc.write_all(b"first").unwrap();
+            assert!(enc.try_finish().is_err());
+            enc.get_mut().limit = usize::MAX;
+            if limit % 2 == 0 {
+                enc.flush().unwrap();
+            }
+            enc.write_all(b"second").unwrap();
+            assert_eq!(
+                enc.finish().unwrap().out,
+                [first.as_slice(), &second].concat()
+            );
+        }
+    }
 
-                // Retry the same data whenever the writer reports `WouldBlock`.
-                let mut pos = 0;
-                while pos < data.len() {
-                    if let Ok(n) = enc.write(&data[pos..]) {
-                        pos += n;
-                    }
+    #[test]
+    fn retry_direct_and_buffered_blocks() {
+        const BLOCK: usize = 64 * 1024;
+        let mut state = 1u32;
+        let mut data = Vec::new();
+        for _ in 0..BLOCK {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.push((state >> 24) as u8);
+        }
+        data.extend_from_slice(&[42; BLOCK]);
+        data.extend_from_slice(&[42; 5000]);
+        for mode in [BlockMode::Independent, BlockMode::Linked] {
+            let info = FrameInfo::new()
+                .block_mode(mode)
+                .block_size(BlockSize::Max64KB)
+                .block_checksums(true)
+                .content_checksum(true);
+            // Stop inside the frame header, first raw block, its checksum, or second block.
+            let first_end = 7 + 4 + BLOCK;
+            for limit in [3, 9, 100, first_end + 2, first_end + 4 + 8] {
+                for buffered in [0, 123] {
+                    let writer = LimitedWriter {
+                        out: Vec::new(),
+                        limit,
+                    };
+                    let mut enc = FrameEncoder::with_frame_info(info.clone(), writer);
+                    enc.write_all(&data[..buffered]).unwrap();
+                    let n = match enc.write(&data[buffered..]) {
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+                        Err(e) => panic!("{e}"),
+                    };
+                    let consumed = buffered + n;
+                    assert!(consumed < data.len());
+                    assert_eq!(consumed % BLOCK, 0);
+                    assert_eq!(enc.get_ref().out.len(), limit);
+                    assert_eq!(
+                        enc.write(&data[consumed..]).unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                    enc.get_mut().limit = usize::MAX;
+                    enc.write_all(&data[consumed..]).unwrap();
+                    let out = enc.finish().unwrap().out;
+                    assert_eq!(lz4_flex_frame_decompress(&out).unwrap(), data);
+                    assert_eq!(lz4_cpp_frame_decompress(&out).unwrap(), data);
                 }
-                while enc.try_finish().is_err() {}
-
-                let out = enc.into_inner().out;
-                assert_eq!(decode_frame(&out), data, "max {max}, fail_at {fail_at}");
             }
         }
     }
 
     #[test]
     fn content_length_error_is_repeatable() {
-        let info = lz4_flex::frame::FrameInfo::new().content_size(Some(10));
-        let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info, Vec::new());
+        let info = FrameInfo::new().content_size(Some(10));
+        let mut enc = FrameEncoder::with_frame_info(info, Vec::new());
         enc.write_all(b"hello").unwrap();
         for _ in 0..3 {
             assert!(matches!(
                 enc.try_finish(),
-                Err(lz4_flex::frame::Error::ContentLengthError {
+                Err(Error::ContentLengthError {
                     expected: 10,
                     actual: 5
                 })
             ));
+            assert_eq!(enc.get_ref().len(), 15 + 4 + 5);
         }
-        let out = enc.into_inner();
-        // Only one frame header was written.
-        assert_eq!(out.len(), 15 + 4 + 5);
+        enc.write_all(b"world").unwrap();
+        assert_eq!(
+            lz4_flex_frame_decompress(&enc.finish().unwrap()).unwrap(),
+            b"helloworld"
+        );
     }
 }
 

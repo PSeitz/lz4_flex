@@ -257,7 +257,6 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
     ext_dict: &[u8],
     input_stream_offset: usize,
 ) -> Result<usize, CompressError> {
-    let input_pos = if USE_DICT { input_pos } else { 0 };
     let input_stream_offset = if USE_DICT { input_stream_offset } else { 0 };
     debug_assert!(USE_DICT || input.len() <= T::MAX_POS);
     assert!(input_pos <= input.len());
@@ -391,14 +390,6 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
         candidate += MINMATCH;
         let duplicate_length = count_same_bytes(input, &mut cur, candidate_source, candidate);
 
-        if USE_DICT {
-            // Note: The `- 2` offset was copied from the reference implementation, it could be
-            // arbitrary. Clamping to input.len() - 8 keeps the 8-byte hash read in bounds.
-            let hash_pos = (cur - 2).min(input.len() - 8);
-            let hash = T::get_hash_at(input, hash_pos);
-            dict.put_at(hash, hash_pos + input_stream_offset);
-        }
-
         // Write token, literals, offset, and match length.
         // Fast path for short literals (< 15): one bounds check covers token (1) + literals (<= 14)
         // + offset (2) + 1-byte match length (1) = 18 bytes.
@@ -425,16 +416,11 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
         }
         literal_start = cur;
 
-        if USE_DICT {
-            non_match_count = 1 << INCREASE_STEPSIZE_BITSHIFT;
-            continue;
-        }
-
         // Fast path when another match starts right after this one (0 literals in between).
         // Because lit_len is 0 and cur == literal_start, we can skip the search loop,
         // backtracking, and literal copy, writing just [token, offset] directly.
         // Hashing cur - 2 and cur together also lets the CPU overlap both loads and hashes.
-        loop {
+        let checked_cur = loop {
             if cur > end_pos_check {
                 return Ok(handle_last_literals(
                     output,
@@ -447,19 +433,27 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
             let prev = cur.saturating_sub(2);
             let hash_prev = T::get_hash_at(input, prev);
             let hash_cur = T::get_hash_at(input, cur);
-            dict.put_at(hash_prev, prev);
+            dict.put_at(hash_prev, prev + input_stream_offset);
             let candidate = dict.get_at(hash_cur);
-            dict.put_at(hash_cur, cur);
+            let Some(candidate) = candidate.checked_sub(input_stream_offset) else {
+                if candidate >= ext_dict_stream_offset {
+                    // Candidate points into ext_dict; let the main search loop handle it at cur.
+                    break false;
+                }
+                dict.put_at(hash_cur, cur + input_stream_offset);
+                break true;
+            };
+            dict.put_at(hash_cur, cur + input_stream_offset);
 
             // checked_sub proves candidate <= cur, eliminating bounds checks on candidate below.
             let Some(distance) = cur.checked_sub(candidate) else {
-                break;
+                break true;
             };
             if T::MAX_POS > MAX_DISTANCE && distance > MAX_DISTANCE {
-                break;
+                break true;
             }
             if get_batch(input, candidate) != get_batch(input, cur) {
-                break;
+                break true;
             }
 
             cur += MINMATCH;
@@ -467,10 +461,14 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
             literal_start = cur;
             output_pos +=
                 write_only_match(&mut output[output_pos..], distance as u16, duplicate_length);
+        };
+        if checked_cur {
+            // We already checked cur and found no match, so continue at cur + 1.
+            cur += 1;
+            non_match_count = (1 << INCREASE_STEPSIZE_BITSHIFT) + 1;
+        } else {
+            non_match_count = 1 << INCREASE_STEPSIZE_BITSHIFT;
         }
-        // We already checked cur and found no match, so continue at cur + 1.
-        cur += 1;
-        non_match_count = (1 << INCREASE_STEPSIZE_BITSHIFT) + 1;
     }
 }
 
