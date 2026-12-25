@@ -420,7 +420,14 @@ fn decode_block<R: io::Read>(
     output_pos: usize,
     ext_dict: &[u8],
 ) -> Result<usize, Error> {
-    if block.len > frame_info.block_size.get_size() {
+    let max_block_size = frame_info.block_size.get_size();
+    // Legacy frames have no uncompressed blocks: allow LZ4_COMPRESSBOUND.
+    let max_len = if frame_info.legacy_frame && block.is_compressed {
+        max_block_size + max_block_size / 255 + 16
+    } else {
+        max_block_size
+    };
+    if block.len > max_len {
         return Err(Error::BlockTooBig);
     }
     let raw = if block.is_compressed {
