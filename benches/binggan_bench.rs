@@ -188,7 +188,7 @@ fn block_compress(mut runner: InputGroup<Vec<u8>, usize>) {
 
     runner.throughput(|data| data.len());
     runner.register("lz4 flex", move |i| {
-        let out = black_box(lz4_flex::compress(i));
+        let out = black_box(lz4_flex::block::compress(i));
         out.len()
     });
     runner.register("lz4 c90", move |i| {
@@ -218,7 +218,7 @@ fn block_decompress() {
         group.set_input_size(data_uncomp.len());
 
         group.register_with_input("lz4 flex", &bundle, move |i| {
-            let size = black_box(lz4_flex::decompress(&i.0, i.1).unwrap());
+            let size = black_box(lz4_flex::block::decompress(&i.0, i.1).unwrap());
             size.len()
         });
         group.register_with_input("lz4 c90", &bundle, move |i| {

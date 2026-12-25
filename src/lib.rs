@@ -100,26 +100,3 @@ pub mod block;
 pub mod frame;
 
 mod fastcpy;
-
-#[deprecated(
-    since = "0.11.0",
-    note = "This re-export is deprecated as it can be confused with the frame API and is not suitable for very large data, use block:: instead"
-)]
-pub use block::compress_into;
-#[deprecated(
-    since = "0.11.0",
-    note = "This re-export is deprecated as it can be confused with the frame API and is not suitable for very large data, use block:: instead"
-)]
-pub use block::decompress_into;
-#[cfg(feature = "alloc")]
-#[deprecated(
-    since = "0.11.0",
-    note = "This re-export is deprecated as it can be confused with the frame API and is not suitable for very large data, use block:: instead"
-)]
-pub use block::{compress, compress_prepend_size};
-#[cfg(feature = "alloc")]
-#[deprecated(
-    since = "0.11.0",
-    note = "This re-export is deprecated as it can be confused with the frame API and is not suitable for very large data, use block:: instead"
-)]
-pub use block::{decompress, decompress_size_prepended};
