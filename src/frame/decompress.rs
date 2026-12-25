@@ -145,7 +145,11 @@ impl<R: io::Read> FrameDecoder<R> {
 
     fn read_next_block_info(&mut self) -> io::Result<Option<DataBlock>> {
         let mut buffer = [0u8; 4];
-        if self.current_frame_info.as_ref().unwrap().legacy_frame {
+        if self
+            .current_frame_info
+            .as_ref()
+            .is_some_and(|info| info.legacy_frame)
+        {
             // Legacy frames have no end mark: EOF at a block boundary ends the frame.
             let read = read_retry(&mut self.r, &mut buffer)?;
             if read == 0 {
