@@ -1,3 +1,5 @@
+#![cfg(feature = "frame")]
+
 use std::io::{Read, Write};
 
 use lz4_flex::frame::{BlockSize, FrameDecoder, FrameEncoder, FrameInfo};
