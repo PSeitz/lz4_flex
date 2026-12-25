@@ -36,6 +36,7 @@ fn main() {
     {
         let data_sets = get_frame_datasets();
         frame_decompress(&data_sets);
+        frame_compress_flushed(&data_sets);
         frame_compress(InputGroup::new_with_inputs(data_sets));
     }
 
@@ -96,6 +97,49 @@ fn frame_decompress(data_sets: &[(String, Vec<u8>)]) {
         });
         group.register_with_input("snap", &comp_snap, move |i| {
             let out = black_box(decompress_snap_frame(i));
+            out.len()
+        });
+
+        group.run();
+    }
+}
+
+#[cfg(feature = "frame")]
+fn frame_compress_flushed(data_sets: &[(String, Vec<u8>)]) {
+    let (_, xml) = data_sets
+        .iter()
+        .find(|(name, _)| name == "xml_collection.xml")
+        .unwrap();
+    let sample = &xml[..xml.len().min(256 * 1024)];
+
+    let mut runner = BenchRunner::with_name("frame_compress_flushed");
+    runner.add_plugin(PeakMemAllocPlugin::new(&GLOBAL));
+
+    for chunk_size in [256usize, 1024, 4096] {
+        let mut group = runner.new_group();
+        group.set_name(format!("xml_256k_flush_{chunk_size}B"));
+        group.set_input_size(sample.len());
+
+        group.register_with_input("lz4 flex independent", &sample, move |input| {
+            let mut frame_info = lz4_flex::frame::FrameInfo::new();
+            frame_info.block_mode = lz4_flex::frame::BlockMode::Independent;
+            let out =
+                black_box(lz4_flex_frame_compress_flushed(frame_info, input, chunk_size).unwrap());
+            out.len()
+        });
+        group.register_with_input("lz4 c90 indep", &sample, move |input| {
+            let out = black_box(lz4_cpp_frame_compress_flushed(input, true, chunk_size).unwrap());
+            out.len()
+        });
+        group.register_with_input("lz4 flex linked", &sample, move |input| {
+            let mut frame_info = lz4_flex::frame::FrameInfo::new();
+            frame_info.block_mode = lz4_flex::frame::BlockMode::Linked;
+            let out =
+                black_box(lz4_flex_frame_compress_flushed(frame_info, input, chunk_size).unwrap());
+            out.len()
+        });
+        group.register_with_input("lz4 c90 linked", &sample, move |input| {
+            let out = black_box(lz4_cpp_frame_compress_flushed(input, false, chunk_size).unwrap());
             out.len()
         });
 
@@ -274,6 +318,27 @@ fn lz4_cpp_frame_compress(input: &[u8], independent: bool) -> Result<Vec<u8>, lz
 }
 
 #[cfg(feature = "frame")]
+fn lz4_cpp_frame_compress_flushed(
+    input: &[u8],
+    independent: bool,
+    chunk_size: usize,
+) -> Result<Vec<u8>, lzzzz::Error> {
+    let pref = lzzzz::lz4f::PreferencesBuilder::new()
+        .block_mode(if independent {
+            lzzzz::lz4f::BlockMode::Independent
+        } else {
+            lzzzz::lz4f::BlockMode::Linked
+        })
+        .build();
+    let mut comp = lzzzz::lz4f::WriteCompressor::new(Vec::new(), pref).unwrap();
+    for chunk in input.chunks(chunk_size) {
+        comp.write_all(chunk).unwrap();
+        comp.flush().unwrap();
+    }
+    Ok(comp.into_inner())
+}
+
+#[cfg(feature = "frame")]
 fn lz4_cpp_frame_decompress(mut input: &[u8]) -> Result<Vec<u8>, lzzzz::lz4f::Error> {
     let mut r = lzzzz::lz4f::ReadDecompressor::new(&mut input)?;
     let mut buf = Vec::new();
@@ -290,6 +355,20 @@ pub fn lz4_flex_frame_compress_with(
     let buffer = Vec::new();
     let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, buffer);
     enc.write_all(input)?;
+    enc.finish()
+}
+
+#[cfg(feature = "frame")]
+fn lz4_flex_frame_compress_flushed(
+    frame_info: lz4_flex::frame::FrameInfo,
+    input: &[u8],
+    chunk_size: usize,
+) -> Result<Vec<u8>, lz4_flex::frame::Error> {
+    let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, Vec::new());
+    for chunk in input.chunks(chunk_size) {
+        enc.write_all(chunk)?;
+        enc.flush()?;
+    }
     enc.finish()
 }
 

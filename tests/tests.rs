@@ -1290,6 +1290,83 @@ mod frame {
             assert_eq!(out, COMPRESSION34K);
         }
     }
+
+    #[test]
+    fn frame_encoder_direct_and_mixed_writes() {
+        // Direct write(&[]) on a fresh encoder (BlockSize::Auto) must return Ok(0), not panic.
+        let mut empty_enc = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        assert_eq!(empty_enc.write(&[]).unwrap(), 0);
+        assert_eq!(
+            lz4_flex_frame_decompress(&empty_enc.finish().unwrap()).unwrap(),
+            b""
+        );
+
+        let mut payload = Vec::with_capacity(260_000);
+        payload.extend_from_slice(COMPRESSION66JSON);
+        payload.extend_from_slice(COMPRESSION66JSON);
+        let mut state: u32 = 0xCAFE_BABE;
+        for _ in 0..70_000 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            payload.push((state >> 24) as u8);
+        }
+        payload.extend_from_slice(COMPRESSION66JSON);
+
+        let verify = |compressed: &[u8], expected: &[u8]| {
+            assert_eq!(lz4_flex_frame_decompress(compressed).unwrap(), expected);
+            let mut decoded_c90 = Vec::new();
+            lzzzz::lz4f::decompress_to_vec(compressed, &mut decoded_c90).unwrap();
+            assert_eq!(decoded_c90, expected);
+        };
+
+        for mode in [BlockMode::Independent, BlockMode::Linked] {
+            let mut info = lz4_flex::frame::FrameInfo::new();
+            info.block_mode = mode;
+            info.block_size = BlockSize::Max64KB;
+            info.block_checksums = true;
+            info.content_checksum = true;
+
+            // Exact multiples and short tails (< LZ4_MIN_LENGTH and == LZ4_MIN_LENGTH).
+            for len in [65_536, 131_072, 196_613, 196_621, payload.len()] {
+                let slice = &payload[..len];
+                let compressed = lz4_flex_frame_compress_with(info.clone(), slice).unwrap();
+                verify(&compressed, slice);
+            }
+
+            // Direct write -> flush -> small write -> large write (exercises prefix + ext_dict wrap).
+            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info.clone(), Vec::new());
+            enc.write_all(&payload[..140_000]).unwrap();
+            enc.flush().unwrap();
+            enc.write_all(&payload[140_000..150_000]).unwrap();
+            enc.write_all(&payload[150_000..]).unwrap();
+            let compressed = enc.finish().unwrap();
+            verify(&compressed, &payload);
+
+            // Repeated small and mixed-size flushes (below and above the Independent clear threshold).
+            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info.clone(), Vec::new());
+            let mut offset = 0;
+            for chunk_len in [5, 128, 256, 512, 1024, 4096, 8192, 128, 256, 4095, 4096, 64] {
+                enc.write_all(&payload[offset..offset + chunk_len]).unwrap();
+                enc.flush().unwrap();
+                offset += chunk_len;
+            }
+            let compressed = enc.finish().unwrap();
+            verify(&compressed, &payload[..offset]);
+
+            // Concatenated multi-block frames on one encoder.
+            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info.clone(), Vec::new());
+            enc.write_all(&payload[..150_000]).unwrap();
+            enc.try_finish().unwrap();
+            enc.write_all(&payload[100_000..]).unwrap();
+            let stream = enc.finish().unwrap();
+            let mut dec = lz4_flex::frame::FrameDecoder::new(&*stream);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).unwrap();
+            assert_eq!(out, &payload[..150_000]);
+            out.clear();
+            dec.read_to_end(&mut out).unwrap();
+            assert_eq!(out, &payload[100_000..]);
+        }
+    }
 }
 
 #[cfg(test)]
