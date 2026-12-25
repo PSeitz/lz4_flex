@@ -17,6 +17,21 @@ use super::{
 };
 use crate::block::WINDOW_SIZE;
 
+const MAX_STREAM_OFFSET: usize = u32::MAX as usize / 2;
+
+/// Minimum independent block size where clearing the 16 KiB hash table to run
+/// `compress_internal::<_, false>` beats advancing `src_stream_offset` without clearing.
+const INDEPENDENT_CLEAR_THRESHOLD: usize = 4 * 1024;
+
+/// Where `compress_and_write_block` reads the next block from.
+enum BlockInput<'a> {
+    /// Read the block (and any linked prefix / `ext_dict`) from `self.src`.
+    InternalBuffer,
+    /// Read directly from the caller's `write()` slice (`buf[block_start..]`,
+    /// using `buf[..block_start]` as linked prefix).
+    CallerSlice { buf: &'a [u8], block_start: usize },
+}
+
 /// A writer for compressing a LZ4 stream.
 ///
 /// This `FrameEncoder` wraps any other writer that implements `io::Write`.
@@ -90,30 +105,6 @@ pub struct FrameEncoder<W: io::Write> {
 }
 
 impl<W: io::Write> FrameEncoder<W> {
-    fn init(&mut self) {
-        let max_block_size = self.frame_info.block_size.get_size();
-        let src_size = if self.frame_info.block_mode == BlockMode::Linked {
-            // In linked mode we consume the input (bumping src_start) but leave the
-            // beginning of src to be used as a prefix in subsequent blocks.
-            // That is at least until we have at least `max_block_size + WINDOW_SIZE`
-            // bytes in src, then we setup an ext_dict with the last WINDOW_SIZE bytes
-            // and the input goes to the beginning of src again.
-            // Since we always want to be able to write a full block (up to max_block_size)
-            // we need a buffer with at least `max_block_size * 2 + WINDOW_SIZE` bytes.
-            max_block_size * 2 + WINDOW_SIZE
-        } else {
-            max_block_size
-        };
-        // Since this method is called potentially multiple times, don't reserve _additional_
-        // capacity if not required.
-        self.src
-            .reserve(src_size.saturating_sub(self.src.capacity()));
-        self.dst.reserve(
-            crate::block::compress::get_maximum_output_size(max_block_size)
-                .saturating_sub(self.dst.capacity()),
-        );
-    }
-
     /// Returns a wrapper around `self` that will finish the stream on drop.
     ///
     /// # Note
@@ -235,12 +226,11 @@ impl<W: io::Write> FrameEncoder<W> {
         Ok(())
     }
 
-    /// Sets up buffers and resets per-frame state before buffering a new frame.
+    /// Sets up block size and resets per-frame state before buffering a new frame.
     fn prepare_frame(&mut self, buf_len: usize) {
         if self.frame_info.block_size == BlockSize::Auto {
             self.frame_info.block_size = BlockSize::from_buf_length(buf_len);
         }
-        self.init();
         if self.content_len != 0 {
             // This is the second or later frame for this Encoder,
             // reset compressor state for the new frame.
@@ -269,67 +259,22 @@ impl<W: io::Write> FrameEncoder<W> {
     /// Consumes the src contents between src_start and src_end,
     /// which shouldn't exceed the max block size.
     fn write_block(&mut self) -> io::Result<()> {
-        if !self.is_frame_open {
-            self.write_header(None)?;
-        }
         let max_block_size = self.frame_info.block_size.get_size();
         debug_assert!(self.src_end - self.src_start <= max_block_size);
 
         // Reposition the compression table if we're anywhere near an overflowing hazard
-        if self.src_stream_offset + max_block_size + WINDOW_SIZE >= u32::MAX as usize / 2 {
+        if self.frame_info.block_mode == BlockMode::Linked
+            && self.src_stream_offset + max_block_size + WINDOW_SIZE >= MAX_STREAM_OFFSET
+        {
             self.compression_table
                 .reposition((self.src_stream_offset - self.ext_dict_len) as _);
             self.src_stream_offset = self.ext_dict_len;
         }
 
-        // input to the compressor, which may include a prefix when blocks are linked
-        let input = &self.src[..self.src_end];
-        // the contents of the block are between src_start and src_end
-        let src = &input[self.src_start..];
-
-        let dst_required_size = crate::block::compress::get_maximum_output_size(src.len());
-
-        self.dst.resize(dst_required_size, 0);
-        let ext_dict = if self.ext_dict_len != 0 {
-            debug_assert_eq!(self.frame_info.block_mode, BlockMode::Linked);
-            &self.src[self.ext_dict_offset..self.ext_dict_offset + self.ext_dict_len]
-        } else {
-            b""
-        };
-        let compress_result = compress_internal::<_, true>(
-            input,
-            self.src_start,
-            &mut self.dst,
-            &mut self.compression_table,
-            ext_dict,
-            self.src_stream_offset,
-        );
-
-        let (block_info, block_data) = match compress_result.map_err(Error::CompressionError)? {
-            comp_len if comp_len < src.len() => {
-                (BlockInfo::Compressed(comp_len as _), &self.dst[..comp_len])
-            }
-            _ => (BlockInfo::Uncompressed(src.len() as _), src),
-        };
-
-        // Write the (un)compressed block to the writer and the block checksum (if applicable).
-        let mut block_info_buffer = [0u8; BLOCK_INFO_SIZE];
-        block_info.write(&mut block_info_buffer[..])?;
-        self.w.write_all(&block_info_buffer[..])?;
-        self.w.write_all(block_data)?;
-        if self.frame_info.block_checksums {
-            let block_checksum = XxHash32::oneshot(0, block_data);
-            self.w.write_all(&block_checksum.to_le_bytes())?;
-        }
-
-        // Content checksum, if applicable
-        if self.frame_info.content_checksum {
-            self.content_hasher.write(src);
-        }
+        self.compress_and_write_block(BlockInput::InternalBuffer)?;
 
         // Buffer and offsets maintenance
-        self.content_len += src.len() as u64;
-        self.src_start += src.len();
+        self.src_start = self.src_end;
         debug_assert_eq!(self.src_start, self.src_end);
         if self.frame_info.block_mode == BlockMode::Linked {
             // In linked mode we consume the input (bumping src_start) but leave the
@@ -337,7 +282,6 @@ impl<W: io::Write> FrameEncoder<W> {
             // That is at least until we have at least `max_block_size + WINDOW_SIZE`
             // bytes in src, then we setup an ext_dict with the last WINDOW_SIZE bytes
             // and the input goes to the beginning of src again.
-            debug_assert_eq!(self.src.capacity(), max_block_size * 2 + WINDOW_SIZE);
             if self.src_start >= max_block_size + WINDOW_SIZE {
                 // The ext_dict will become the last WINDOW_SIZE bytes
                 self.ext_dict_offset = self.src_end - WINDOW_SIZE;
@@ -362,31 +306,161 @@ impl<W: io::Write> FrameEncoder<W> {
                 self.ext_dict_len == 0 || self.src_start + max_block_size <= self.ext_dict_offset
             );
         } else {
-            // In independent block mode we consume the entire src buffer
-            // which is sized equal to the frame max_block_size.
             debug_assert_eq!(self.ext_dict_len, 0);
-            debug_assert_eq!(self.src.capacity(), max_block_size);
             self.src_start = 0;
             self.src_end = 0;
-            // Advance stream offset so we don't have to reset the match dict
-            // for the next block.
-            self.src_stream_offset += src.len();
         }
         debug_assert!(self.src_start <= self.src_end);
-        debug_assert!(self.src_start + max_block_size <= self.src.capacity());
+        Ok(())
+    }
+
+    fn compress_and_write_block(&mut self, block_input: BlockInput<'_>) -> io::Result<()> {
+        if !self.is_frame_open {
+            self.write_header(None)?;
+        }
+        let (input, input_pos, ext_dict) = match block_input {
+            BlockInput::CallerSlice { buf, block_start } => (buf, block_start, &[][..]),
+            BlockInput::InternalBuffer => {
+                let ext_dict = if self.ext_dict_len != 0 {
+                    debug_assert_eq!(self.frame_info.block_mode, BlockMode::Linked);
+                    &self.src[self.ext_dict_offset..self.ext_dict_offset + self.ext_dict_len]
+                } else {
+                    b""
+                };
+                (&self.src[..self.src_end], self.src_start, ext_dict)
+            }
+        };
+        let src = &input[input_pos..];
+        let dst_required_size = crate::block::compress::get_maximum_output_size(src.len());
+        if self.dst.len() < dst_required_size {
+            self.dst.resize(dst_required_size, 0);
+        }
+
+        let compress_result = if self.frame_info.block_mode == BlockMode::Independent {
+            if self.src_stream_offset != 0
+                && (src.len() >= INDEPENDENT_CLEAR_THRESHOLD
+                    || self.src_stream_offset + src.len() >= MAX_STREAM_OFFSET)
+            {
+                self.compression_table.clear();
+                self.src_stream_offset = 0;
+            }
+            let result = if self.src_stream_offset == 0 {
+                compress_internal::<_, false>(
+                    src,
+                    0,
+                    &mut self.dst,
+                    &mut self.compression_table,
+                    b"",
+                    0,
+                )
+            } else {
+                compress_internal::<_, true>(
+                    src,
+                    0,
+                    &mut self.dst,
+                    &mut self.compression_table,
+                    b"",
+                    self.src_stream_offset,
+                )
+            };
+            self.src_stream_offset += src.len();
+            result
+        } else if ext_dict.is_empty() && self.src_stream_offset == 0 {
+            compress_internal::<_, false>(
+                input,
+                input_pos,
+                &mut self.dst,
+                &mut self.compression_table,
+                b"",
+                0,
+            )
+        } else {
+            compress_internal::<_, true>(
+                input,
+                input_pos,
+                &mut self.dst,
+                &mut self.compression_table,
+                ext_dict,
+                self.src_stream_offset,
+            )
+        };
+
+        let (block_info, block_data) = match compress_result.map_err(Error::CompressionError)? {
+            comp_len if comp_len < src.len() => {
+                (BlockInfo::Compressed(comp_len as _), &self.dst[..comp_len])
+            }
+            _ => (BlockInfo::Uncompressed(src.len() as _), src),
+        };
+
+        // Write the (un)compressed block to the writer and the block checksum (if applicable).
+        let mut block_info_buffer = [0u8; BLOCK_INFO_SIZE];
+        block_info.write(&mut block_info_buffer[..])?;
+        self.w.write_all(&block_info_buffer[..])?;
+        self.w.write_all(block_data)?;
+        if self.frame_info.block_checksums {
+            let block_checksum = XxHash32::oneshot(0, block_data);
+            self.w.write_all(&block_checksum.to_le_bytes())?;
+        }
+
+        // Content checksum, if applicable
+        if self.frame_info.content_checksum {
+            self.content_hasher.write(src);
+        }
+        self.content_len += src.len() as u64;
         Ok(())
     }
 }
 
 impl<W: io::Write> io::Write for FrameEncoder<W> {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
-        if !self.is_frame_open && self.src_start == self.src_end && !buf.is_empty() {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if !self.is_frame_open && self.src_start == self.src_end {
             self.prepare_frame(buf.len());
         }
         let buf_len = buf.len();
+        let max_block_size = self.frame_info.block_size.get_size();
+
+        // Compress full blocks directly from the caller's slice when the internal buffer is empty.
+        if self.src_start == self.src_end && buf.len() > max_block_size {
+            if self.frame_info.block_mode == BlockMode::Independent {
+                while buf.len() > max_block_size {
+                    self.compress_and_write_block(BlockInput::CallerSlice {
+                        buf: &buf[..max_block_size],
+                        block_start: 0,
+                    })?;
+                    buf = &buf[max_block_size..];
+                }
+            } else if self.src_end == 0 && self.ext_dict_len == 0 && self.src_stream_offset == 0 {
+                let stream_limit = MAX_STREAM_OFFSET - max_block_size - WINDOW_SIZE;
+                let mut written = 0;
+                while buf.len() - written > max_block_size && written < stream_limit {
+                    self.compress_and_write_block(BlockInput::CallerSlice {
+                        buf: &buf[..written + max_block_size],
+                        block_start: written,
+                    })?;
+                    written += max_block_size;
+                }
+                if written > 0 {
+                    // Retain the last WINDOW_SIZE bytes as prefix plus the remaining tail
+                    // in one allocation so self.src does not reallocate.
+                    let prefix_len = written.min(WINDOW_SIZE);
+                    let tail_len = (buf.len() - written).min(max_block_size);
+                    self.src.clear();
+                    self.src
+                        .extend_from_slice(&buf[written - prefix_len..written + tail_len]);
+                    self.src_start = prefix_len;
+                    self.src_end = prefix_len + tail_len;
+                    self.src_stream_offset = written - prefix_len;
+                    buf = &buf[written + tail_len..];
+                }
+            }
+        }
+
         while !buf.is_empty() {
             let src_filled = self.src_end - self.src_start;
-            let max_fill_len = self.frame_info.block_size.get_size() - src_filled;
+            let max_fill_len = max_block_size - src_filled;
             if max_fill_len == 0 {
                 // make space by writing next block
                 self.write_block()?;
@@ -476,8 +550,6 @@ impl<W: fmt::Debug + io::Write> fmt::Debug for FrameEncoder<W> {
 /// Copy `src` into `target` starting from the `start` index, overwriting existing data if any.
 #[inline]
 fn vec_copy_overwriting(target: &mut Vec<u8>, target_start: usize, src: &[u8]) {
-    debug_assert!(target_start + src.len() <= target.capacity());
-
     // By combining overwriting (copy_from_slice) and extending (extend_from_slice)
     // we can fill the ring buffer without initializing it (eg. filling with 0).
     let overwrite_len = (target.len() - target_start).min(src.len());
