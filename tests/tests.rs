@@ -6,15 +6,12 @@ extern crate more_asserts;
 use std::iter;
 
 use lz4_compress::compress as lz4_rust_compress;
+use lz4_flex::block::{
+    compress as compress_block, compress_prepend_size, decompress, decompress_size_prepended,
+    decompress_size_prepended_with_dict,
+};
 #[cfg(feature = "frame")]
 use lz4_flex::frame::BlockMode;
-use lz4_flex::{
-    block::{
-        compress_prepend_size, decompress, decompress_size_prepended,
-        decompress_size_prepended_with_dict,
-    },
-    compress as compress_block,
-};
 
 const COMPRESSION1K: &[u8] = include_bytes!("../benches/compression_1k.txt");
 const COMPRESSION34K: &[u8] = include_bytes!("../benches/compression_34k.txt");

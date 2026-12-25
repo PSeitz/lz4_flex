@@ -1,6 +1,6 @@
 use std::panic;
 
-use lz4_flex::{block::decompress_size_prepended_with_dict, decompress_size_prepended};
+use lz4_flex::block::{decompress_size_prepended, decompress_size_prepended_with_dict};
 
 fn main() {
     println!("Hello, world!");
