@@ -66,8 +66,8 @@ fn read_match_offset(input: &mut &[u8]) -> Result<usize, DecompressError> {
 
 #[cold]
 #[inline(never)]
-fn cold_err<T>(err: DecompressError) -> Result<T, DecompressError> {
-    Err(err)
+fn cold_err(err: DecompressError) -> DecompressError {
+    err
 }
 
 #[cold]
@@ -168,9 +168,9 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
             // In this branch match_length is at most 18 (14 + MINMATCH).
             // When offset >= match_length (>= 4), offset is guaranteed non-zero, so the zero
             // check is deferred to the rare overlapping branch below.
-            let Some(start) = output_pos.checked_sub(offset) else {
-                return cold_err(DecompressError::OffsetOutOfBounds);
-            };
+            let start = output_pos
+                .checked_sub(offset)
+                .ok_or_else(|| cold_err(DecompressError::OffsetOutOfBounds))?;
             if offset >= match_length {
                 // Re-slicing to output_pos + 16 eliminates both panic bounds checks that
                 // copy_within otherwise emits on start + 16 and output_pos. Copying 16 bytes
@@ -186,7 +186,7 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
                 }
             } else {
                 if offset == 0 {
-                    return cold_err(DecompressError::OffsetZero);
+                    return Err(cold_err(DecompressError::OffsetZero));
                 }
                 copy_overlapping(output, output_pos, start, match_length);
             }
@@ -265,9 +265,9 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
                 actual: output.len(),
             });
         }
-        let Some((&next_token, rest)) = input.split_first() else {
-            return cold_err(DecompressError::ExpectedAnotherByte);
-        };
+        let (&next_token, rest) = input
+            .split_first()
+            .ok_or_else(|| cold_err(DecompressError::ExpectedAnotherByte))?;
         token = next_token;
         input = rest;
 
@@ -351,9 +351,9 @@ fn duplicate_slice(
     match_length: usize,
 ) -> Result<(), DecompressError> {
     // Use checked_sub so LLVM proves start <= output_pos <= output.len().
-    let Some(start) = output_pos.checked_sub(offset) else {
-        return cold_err(DecompressError::OffsetOutOfBounds);
-    };
+    let start = output_pos
+        .checked_sub(offset)
+        .ok_or_else(|| cold_err(DecompressError::OffsetOutOfBounds))?;
     if match_length > offset {
         duplicate_overlapping(output, output_pos, start, offset, match_length);
         return Ok(());
