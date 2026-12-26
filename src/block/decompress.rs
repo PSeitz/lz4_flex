@@ -396,8 +396,22 @@ pub fn decompress_size_prepended(input: &[u8]) -> Result<Vec<u8>, DecompressErro
     decompress(input, uncompressed_size)
 }
 
+#[cfg(feature = "alloc")]
+const VEC_SPARE_LIMIT: usize = 4 * 1024;
+
+#[cfg(feature = "alloc")]
+#[cold]
+#[inline(never)]
+fn shrink_spare(v: &mut Vec<u8>) {
+    v.shrink_to_fit();
+}
+
 /// Decompress all bytes of `input` into a new vec.
 /// The passed parameter `min_uncompressed_size` needs to be equal or larger than the uncompressed size.
+///
+/// The initial allocation is capped at `255 * input.len()` (saturating on overflow), since an LZ4
+/// block cannot expand beyond 255x its compressed length. If at least 4 KiB of spare capacity
+/// remains after decompression, the returned vector is shrunk to fit.
 ///
 /// # Panics
 /// May panic if the parameter `min_uncompressed_size` is smaller than the
@@ -406,9 +420,13 @@ pub fn decompress_size_prepended(input: &[u8]) -> Result<Vec<u8>, DecompressErro
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 #[inline]
 pub fn decompress(input: &[u8], min_uncompressed_size: usize) -> Result<Vec<u8>, DecompressError> {
-    let mut decompressed: Vec<u8> = vec![0; min_uncompressed_size];
+    let alloc_size = min_uncompressed_size.min(input.len().saturating_mul(super::MAX_EXPANSION));
+    let mut decompressed: Vec<u8> = vec![0; alloc_size];
     let decomp_len = decompress_internal::<false>(input, &mut decompressed, 0, b"")?;
     decompressed.truncate(decomp_len);
+    if alloc_size - decomp_len >= VEC_SPARE_LIMIT {
+        shrink_spare(&mut decompressed);
+    }
     Ok(decompressed)
 }
 
@@ -428,6 +446,10 @@ pub fn decompress_size_prepended_with_dict(
 /// Decompress all bytes of `input` into a new vec.
 /// The passed parameter `min_uncompressed_size` needs to be equal or larger than the uncompressed size.
 ///
+/// The initial allocation is capped at `255 * input.len()` (saturating on overflow), since an LZ4
+/// block cannot expand beyond 255x its compressed length. If at least 4 KiB of spare capacity
+/// remains after decompression, the returned vector is shrunk to fit.
+///
 /// # Panics
 /// May panic if the parameter `min_uncompressed_size` is smaller than the
 /// uncompressed data.
@@ -439,9 +461,13 @@ pub fn decompress_with_dict(
     min_uncompressed_size: usize,
     ext_dict: &[u8],
 ) -> Result<Vec<u8>, DecompressError> {
-    let mut decompressed: Vec<u8> = vec![0; min_uncompressed_size];
+    let alloc_size = min_uncompressed_size.min(input.len().saturating_mul(super::MAX_EXPANSION));
+    let mut decompressed: Vec<u8> = vec![0; alloc_size];
     let decomp_len = decompress_internal::<true>(input, &mut decompressed, 0, ext_dict)?;
     decompressed.truncate(decomp_len);
+    if alloc_size - decomp_len >= VEC_SPARE_LIMIT {
+        shrink_spare(&mut decompressed);
+    }
     Ok(decompressed)
 }
 
