@@ -171,6 +171,8 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
                 // 16-byte SIMD load/store on the common path.
                 let copy_end = output_pos + 16;
                 debug_assert!(copy_end <= output.len());
+                // Always true (safe_output_margin leaves >= 20 bytes), kept to avoid a panic path
+                // because LLVM still emits this bounds check.
                 if copy_end <= output.len() {
                     output[..copy_end].copy_within(start..start + 16, output_pos);
                 }
