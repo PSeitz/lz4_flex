@@ -102,6 +102,8 @@ pub struct FrameEncoder<W: io::Write> {
     data_to_frame_written: bool,
     /// The frame information to be used in this encoder.
     frame_info: FrameInfo,
+    /// The resolved block size for the current frame.
+    current_block_size: BlockSize,
 }
 
 impl<W: io::Write> FrameEncoder<W> {
@@ -131,6 +133,7 @@ impl<W: io::Write> FrameEncoder<W> {
             dst: Vec::new(),
             is_frame_open: false,
             data_to_frame_written: false,
+            current_block_size: frame_info.block_size,
             frame_info,
             src_start: 0,
             src_end: 0,
@@ -228,9 +231,10 @@ impl<W: io::Write> FrameEncoder<W> {
 
     /// Sets up block size and resets per-frame state before buffering a new frame.
     fn prepare_frame(&mut self, buf_len: usize) {
-        if self.frame_info.block_size == BlockSize::Auto {
-            self.frame_info.block_size = BlockSize::from_buf_length(buf_len);
-        }
+        self.current_block_size = match self.frame_info.block_size {
+            BlockSize::Auto => BlockSize::from_buf_length(buf_len),
+            bs => bs,
+        };
         if self.content_len != 0 {
             // This is the second or later frame for this Encoder,
             // reset compressor state for the new frame.
@@ -248,6 +252,7 @@ impl<W: io::Write> FrameEncoder<W> {
     /// Writes the frame header and marks the frame open.
     fn write_header(&mut self, content_size: Option<u64>) -> io::Result<()> {
         let mut header_info = self.frame_info.clone();
+        header_info.block_size = self.current_block_size;
         header_info.content_size = header_info.content_size.or(content_size);
         let mut frame_info_buffer = [0u8; MAX_FRAME_INFO_SIZE];
         let size = header_info.write(&mut frame_info_buffer)?;
@@ -259,7 +264,7 @@ impl<W: io::Write> FrameEncoder<W> {
     /// Consumes the src contents between src_start and src_end,
     /// which shouldn't exceed the max block size.
     fn write_block(&mut self) -> io::Result<()> {
-        let max_block_size = self.frame_info.block_size.get_size();
+        let max_block_size = self.current_block_size.get_size();
         debug_assert!(self.src_end - self.src_start <= max_block_size);
 
         // Reposition the compression table if we're anywhere near an overflowing hazard
@@ -420,7 +425,7 @@ impl<W: io::Write> io::Write for FrameEncoder<W> {
             self.prepare_frame(buf.len());
         }
         let buf_len = buf.len();
-        let max_block_size = self.frame_info.block_size.get_size();
+        let max_block_size = self.current_block_size.get_size();
 
         // Compress full blocks directly from the caller's slice when the internal buffer is empty.
         if self.src_start == self.src_end && buf.len() > max_block_size {
@@ -531,6 +536,7 @@ impl<W: fmt::Debug + io::Write> fmt::Debug for FrameEncoder<W> {
         f.debug_struct("FrameEncoder")
             .field("w", &self.w)
             .field("frame_info", &self.frame_info)
+            .field("current_block_size", &self.current_block_size)
             .field("is_frame_open", &self.is_frame_open)
             .field("content_hasher", &self.content_hasher)
             .field("content_len", &self.content_len)
