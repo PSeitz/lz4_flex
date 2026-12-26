@@ -66,6 +66,12 @@ fn read_match_offset(input: &mut &[u8]) -> Result<usize, DecompressError> {
 
 #[cold]
 #[inline(never)]
+fn cold_err(err: DecompressError) -> DecompressError {
+    err
+}
+
+#[cold]
+#[inline(never)]
 fn copy_match_tail_2(output: &mut [u8], output_pos: usize, start: usize) {
     output.copy_within(start + 16..start + 18, output_pos + 16);
 }
@@ -105,16 +111,15 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
     // Exhaust the decoder by reading and decompressing all blocks until the remaining buffer is
     // empty. A valid LZ4 block always ends after a literal sequence (checked below), so reaching
     // the top of the loop with an empty input is a truncated block error.
-    loop {
-        // Read the token. The token is the first byte in a block. It is divided into two 4-bit
-        // subtokens, the higher and the lower.
-        // This token contains two 4-bit "fields", a higher and a lower, representing the literals'
-        // length and the back reference's length, respectively.
-        let Some((&token, rest)) = input.split_first() else {
-            return Err(DecompressError::ExpectedAnotherByte);
-        };
-        input = rest;
+    let Some((&first_token, rest)) = input.split_first() else {
+        return Err(DecompressError::ExpectedAnotherByte);
+    };
+    input = rest;
+    let mut token = first_token;
 
+    loop {
+        // The token is divided into two 4-bit fields: the higher nibble is the literal length
+        // and the lower nibble is the match length.
         let literal_token = (token >> 4) as usize;
         let match_token = (token & 0xF) as usize;
 
@@ -138,14 +143,16 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
             output[output_pos..][..16].copy_from_slice(in_chunk);
             output_pos += literal_length;
 
-            // input.len() >= 18 and literal_length <= 14 leave >= 2 bytes, so LLVM skips the
-            // split_first empty check on the next loop iteration.
-            input = &input[literal_length + 2..];
-
             // literal_length <= 14 proves both indices are within the 16-byte chunk.
             let offset =
                 u16::from_le_bytes([in_chunk[literal_length], in_chunk[literal_length + 1]])
                     as usize;
+
+            // Load the next token early and advance past it in one step.
+            // input.len() >= 18 and literal_length <= 14 guarantee literal_length + 2 <= 16 < 18,
+            // so both accesses omit bounds checks and overlap the load with the match copy.
+            token = input[literal_length + 2];
+            input = &input[literal_length + 3..];
 
             if USE_DICT && offset > output_pos {
                 let copied =
@@ -163,7 +170,7 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
             // check is deferred to the rare overlapping branch below.
             let start = output_pos
                 .checked_sub(offset)
-                .ok_or(DecompressError::OffsetOutOfBounds)?;
+                .ok_or_else(|| cold_err(DecompressError::OffsetOutOfBounds))?;
             if offset >= match_length {
                 // Re-slicing to output_pos + 16 eliminates both panic bounds checks that
                 // copy_within otherwise emits on start + 16 and output_pos. Copying 16 bytes
@@ -181,7 +188,7 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
                 }
             } else {
                 if offset == 0 {
-                    return Err(DecompressError::OffsetZero);
+                    return Err(cold_err(DecompressError::OffsetZero));
                 }
                 copy_overlapping(output, output_pos, start, match_length);
             }
@@ -260,19 +267,22 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
                 actual: output.len(),
             });
         }
+        let (&next_token, rest) = input
+            .split_first()
+            .ok_or_else(|| cold_err(DecompressError::ExpectedAnotherByte))?;
+        token = next_token;
+        input = rest;
+
         if USE_DICT && offset > output_pos {
             let copied = copy_from_dict(output, &mut output_pos, ext_dict, offset, match_length)?;
-            if copied == match_length {
-                continue;
-            }
-            // match crosses ext_dict and output, offset is still correct as output_len was
-            // increased
             match_length -= copied;
         }
-        // We now copy from the already decompressed buffer. This allows us for storing duplicates
-        // by simply referencing the other location.
-        duplicate_slice(output, output_pos, offset, match_length)?;
-        output_pos += match_length;
+        if !USE_DICT || match_length != 0 {
+            // We now copy from the already decompressed buffer. This allows us for storing
+            // duplicates by simply referencing the other location.
+            duplicate_slice(output, output_pos, offset, match_length)?;
+            output_pos += match_length;
+        }
     }
     Ok(output_pos - initial_output_pos)
 }
@@ -345,7 +355,7 @@ fn duplicate_slice(
     // Use checked_sub so LLVM proves start <= output_pos <= output.len().
     let start = output_pos
         .checked_sub(offset)
-        .ok_or(DecompressError::OffsetOutOfBounds)?;
+        .ok_or_else(|| cold_err(DecompressError::OffsetOutOfBounds))?;
     if match_length > offset {
         duplicate_overlapping(output, output_pos, start, offset, match_length);
         return Ok(());
