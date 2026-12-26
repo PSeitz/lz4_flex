@@ -11,7 +11,7 @@ use super::header::{
     MAX_FRAME_INFO_SIZE, MIN_FRAME_INFO_SIZE,
 };
 use super::Error;
-use crate::block::{decompress::decompress_internal, WINDOW_SIZE};
+use crate::block::{decompress::decompress_internal, MAX_EXPANSION, WINDOW_SIZE};
 
 /// A reader for decompressing the LZ4 frame format
 ///
@@ -330,11 +330,14 @@ impl<R: io::Read> io::Read for FrameDecoder<R> {
         while let Some(block) = self.read_next_block_info()? {
             let max_output = if !block.is_compressed {
                 block.len.min(max_block_size)
-            } else if let Some(size) = frame_info.content_size {
-                size.saturating_sub(self.content_len)
-                    .min(max_block_size as u64) as usize
             } else {
-                max_block_size
+                let cap = match frame_info.content_size {
+                    Some(size) => size
+                        .saturating_sub(self.content_len)
+                        .min(max_block_size as u64) as usize,
+                    None => max_block_size,
+                };
+                cap.min(block.len.saturating_mul(MAX_EXPANSION))
             };
             let cur_len = buf.len();
             let prefix_start = if is_linked { frame_start } else { cur_len };
