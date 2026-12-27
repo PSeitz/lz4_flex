@@ -9,39 +9,39 @@
 Fastest LZ4 implementation in Rust. Originally based on [redox-os' lz4 compression](https://crates.io/crates/lz4-compress), but now a complete rewrite.
 The results in the table are from a benchmark in this project (66Kb JSON, 10MB dickens) with the block format. 
 
-AMD EPYC 9R45 (x86_64, Zen 5), rustc 1.100.0, Linux
+AMD EPYC 9R45 (x86_64, Zen 5), rustc 1.101.0, Linux
 
 66Kb JSON
 |    Compressor        | Compression | Decompression | Ratio		 |
 |----------------------|-------------|---------------|---------------|
-| lz4_flex             | 2992 MiB/s  | 11483 MiB/s   | 0.2290   	 |
-| lzzzz (lz4 1.10.0)   | 2726 MiB/s  | 11099 MiB/s   | 0.2284   	 |
+| lz4_flex             | 2979 MiB/s  | 11422 MiB/s   | 0.2290   	 |
+| lzzzz (lz4 1.10.0)   | 2722 MiB/s  | 11175 MiB/s   | 0.2284   	 |
 | lz4_fear             | 1321 MiB/s  | 2770 MiB/s    | 0.2284	     |
 | snap                 | 2515 MiB/s  | 5399 MiB/s    | 0.2243      |
 
 10 Mb dickens
 |    Compressor        | Compression | Decompression | Ratio		 |
 |----------------------|-------------|---------------|---------------|
-| lz4_flex             | 548 MiB/s   | 5045 MiB/s    | 0.6373 |
-| lzzzz (lz4 1.10.0)   | 540 MiB/s   | 5003 MiB/s    | 0.6372 |
+| lz4_flex             | 547 MiB/s   | 5173 MiB/s    | 0.6373 |
+| lzzzz (lz4 1.10.0)   | 541 MiB/s   | 5024 MiB/s    | 0.6372 |
 | lz4_fear             | 300 MiB/s   | 662 MiB/s     | 0.6372 |
 | snap                 | 412 MiB/s   | 1200 MiB/s    | 0.6276 |
 
-AWS Graviton4 (ARM64, Neoverse-V2), rustc 1.100.0, Linux
+AWS Graviton4 (ARM64, Neoverse-V2), rustc 1.101.0, Linux
 
 66Kb JSON
 |    Compressor        | Compression | Decompression | Ratio		 |
 |----------------------|-------------|---------------|---------------|
-| lz4_flex             | 1818 MiB/s  | 7518 MiB/s    | 0.2290   	 |
-| lzzzz (lz4 1.10.0)   | 1777 MiB/s  | 6222 MiB/s    | 0.2284   	 |
+| lz4_flex             | 1822 MiB/s  | 7563 MiB/s    | 0.2290   	 |
+| lzzzz (lz4 1.10.0)   | 1740 MiB/s  | 6222 MiB/s    | 0.2284   	 |
 | lz4_fear             | 650 MiB/s   | 1981 MiB/s    | 0.2284	     |
 | snap                 | 1687 MiB/s  | 3690 MiB/s    | 0.2243      |
 
 10 Mb dickens
 |    Compressor        | Compression | Decompression | Ratio		 |
 |----------------------|-------------|---------------|---------------|
-| lz4_flex             | 442 MiB/s   | 3226 MiB/s    | 0.6373 |
-| lzzzz (lz4 1.10.0)   | 438 MiB/s   | 3047 MiB/s    | 0.6372 |
+| lz4_flex             | 445 MiB/s   | 3157 MiB/s    | 0.6373 |
+| lzzzz (lz4 1.10.0)   | 437 MiB/s   | 3047 MiB/s    | 0.6372 |
 | lz4_fear             | 227 MiB/s   | 612 MiB/s     | 0.6372 |
 | snap                 | 362 MiB/s   | 987 MiB/s     | 0.6276 |
 
@@ -96,27 +96,27 @@ Currently 4 implementations are compared: this crate, [lz-fear](https://github.c
 - lz-fear: https://github.com/main--/rust-lz-fear
 - snap: https://github.com/burntsushi/rust-snappy
 
-### Frame Format (default block sizes, median, rustc 1.100.0, lzzzz 2.0.0, Linux)
+### Frame Format (default block sizes, median, rustc 1.101.0, lzzzz 2.0.0, Linux)
 
 AMD EPYC 9R45 (x86_64, Zen 5)
 
 | Dataset | lz4_flex indep (comp / decomp) | lzzzz indep (comp / decomp) | lz4_flex linked (comp / decomp) | lzzzz linked (comp / decomp) |
 |---|---|---|---|---|
-| 1k | 0.86 GB/s / 4.71 GB/s | 0.67 GB/s / 0.86 GB/s | 0.86 GB/s / 4.68 GB/s | 0.62 GB/s / 0.89 GB/s |
-| dickens | 0.54 GB/s / 1.80 GB/s | 0.41 GB/s / 1.58 GB/s | 0.53 GB/s / 1.80 GB/s | 0.50 GB/s / 1.76 GB/s |
-| hdfs | 2.31 GB/s / 3.60 GB/s | 2.91 GB/s / 3.44 GB/s | 2.13 GB/s / 3.60 GB/s | 2.17 GB/s / 3.43 GB/s |
-| reymont | 0.52 GB/s / 2.35 GB/s | 0.61 GB/s / 2.15 GB/s | 0.52 GB/s / 2.34 GB/s | 0.53 GB/s / 2.39 GB/s |
-| xml | 1.13 GB/s / 2.48 GB/s | 1.13 GB/s / 2.51 GB/s | 1.11 GB/s / 2.49 GB/s | 1.11 GB/s / 2.56 GB/s |
+| 1k | 0.87 GB/s / 4.87 GB/s | 0.68 GB/s / 0.86 GB/s | 0.87 GB/s / 4.87 GB/s | 0.62 GB/s / 0.88 GB/s |
+| dickens | 0.55 GB/s / 2.01 GB/s | 0.41 GB/s / 1.63 GB/s | 0.54 GB/s / 2.02 GB/s | 0.50 GB/s / 1.86 GB/s |
+| hdfs | 2.31 GB/s / 3.69 GB/s | 2.92 GB/s / 3.44 GB/s | 2.13 GB/s / 3.69 GB/s | 2.23 GB/s / 3.52 GB/s |
+| reymont | 0.53 GB/s / 2.65 GB/s | 0.60 GB/s / 2.13 GB/s | 0.52 GB/s / 2.64 GB/s | 0.53 GB/s / 2.42 GB/s |
+| xml | 1.15 GB/s / 2.66 GB/s | 1.12 GB/s / 2.54 GB/s | 1.12 GB/s / 2.66 GB/s | 1.13 GB/s / 2.73 GB/s |
 
 AWS Graviton4 (ARM64, Neoverse-V2)
 
 | Dataset | lz4_flex indep (comp / decomp) | lzzzz indep (comp / decomp) | lz4_flex linked (comp / decomp) | lzzzz linked (comp / decomp) |
 |---|---|---|---|---|
-| 1k | 0.56 GB/s / 2.88 GB/s | 0.46 GB/s / 0.57 GB/s | 0.56 GB/s / 2.88 GB/s | 0.46 GB/s / 0.59 GB/s |
-| dickens | 0.42 GB/s / 1.10 GB/s | 0.31 GB/s / 0.89 GB/s | 0.42 GB/s / 1.10 GB/s | 0.38 GB/s / 1.02 GB/s |
-| hdfs | 1.89 GB/s / 2.53 GB/s | 2.27 GB/s / 2.23 GB/s | 1.76 GB/s / 2.55 GB/s | 1.88 GB/s / 2.22 GB/s |
-| reymont | 0.43 GB/s / 1.50 GB/s | 0.46 GB/s / 1.21 GB/s | 0.43 GB/s / 1.50 GB/s | 0.44 GB/s / 1.36 GB/s |
-| xml | 0.94 GB/s / 1.75 GB/s | 0.90 GB/s / 1.58 GB/s | 0.92 GB/s / 1.75 GB/s | 0.94 GB/s / 1.66 GB/s |
+| 1k | 0.57 GB/s / 2.94 GB/s | 0.47 GB/s / 0.57 GB/s | 0.57 GB/s / 2.94 GB/s | 0.46 GB/s / 0.58 GB/s |
+| dickens | 0.42 GB/s / 1.03 GB/s | 0.31 GB/s / 0.84 GB/s | 0.41 GB/s / 1.04 GB/s | 0.37 GB/s / 0.95 GB/s |
+| hdfs | 1.85 GB/s / 2.34 GB/s | 2.24 GB/s / 2.00 GB/s | 1.74 GB/s / 2.34 GB/s | 1.84 GB/s / 1.98 GB/s |
+| reymont | 0.43 GB/s / 1.36 GB/s | 0.46 GB/s / 1.09 GB/s | 0.42 GB/s / 1.35 GB/s | 0.44 GB/s / 1.22 GB/s |
+| xml | 0.93 GB/s / 1.56 GB/s | 0.91 GB/s / 1.39 GB/s | 0.92 GB/s / 1.56 GB/s | 0.94 GB/s / 1.44 GB/s |
 
 ## Fuzzer
 This fuzz target generates corrupted data for the decompressor:\
