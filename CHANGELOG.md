@@ -1,3 +1,8 @@
+1.0.1 (2026-12-27)
+==================
+### Performance
+- Optimize safe block decompression loop with early next-token loading and cold error paths (+9–28% on x86_64, +7–9% on ARM64) [#276](https://github.com/PSeitz/lz4_flex/pull/276)
+
 1.0.0 (2026-12-25)
 ==================
 ### Breaking Changes
