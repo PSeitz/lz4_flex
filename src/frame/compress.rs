@@ -264,7 +264,11 @@ impl<W: io::Write> FrameEncoder<W> {
 
         // Reposition the compression table if we're anywhere near an overflowing hazard
         if self.frame_info.block_mode == BlockMode::Linked
-            && self.src_stream_offset + max_block_size + WINDOW_SIZE >= MAX_STREAM_OFFSET
+            && self
+                .src_stream_offset
+                .saturating_add(self.src_end)
+                .saturating_add(self.ext_dict_len)
+                >= MAX_STREAM_OFFSET
         {
             self.compression_table
                 .reposition((self.src_stream_offset - self.ext_dict_len) as _);
@@ -555,4 +559,141 @@ fn vec_copy_overwriting(target: &mut Vec<u8>, target_start: usize, src: &[u8]) {
     let overwrite_len = (target.len() - target_start).min(src.len());
     target[target_start..target_start + overwrite_len].copy_from_slice(&src[..overwrite_len]);
     target.extend_from_slice(&src[overwrite_len..]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn patterned_bytes(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| seed.wrapping_add(((i / 16) ^ (i.wrapping_mul(31) >> 3)) as u8))
+            .collect()
+    }
+
+    fn assert_frame_roundtrip(compressed: &[u8], expected: &[u8]) {
+        let mut decoder = crate::frame::FrameDecoder::new(compressed);
+        let mut decoded = Vec::new();
+        decoder.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, expected);
+
+        let mut decoded_ref = Vec::new();
+        lzzzz::lz4f::decompress_to_vec(compressed, &mut decoded_ref).unwrap();
+        assert_eq!(decoded_ref, expected);
+    }
+
+    #[test]
+    fn linked_reposition_bounds_total_span_for_32bit_isize_max() {
+        let frame_info = FrameInfo::new()
+            .block_mode(BlockMode::Linked)
+            .block_size(BlockSize::Max64KB)
+            .content_checksum(true);
+        let mut enc = FrameEncoder::with_frame_info(frame_info, Vec::new());
+        let mut expected = Vec::new();
+
+        let block1 = patterned_bytes(65_536, 0x11);
+        enc.write_all(&block1).unwrap();
+        enc.flush().unwrap();
+        expected.extend_from_slice(&block1);
+        assert_eq!(enc.src_start, 65_536);
+
+        let block2 = patterned_bytes(32_768, 0x22);
+        enc.write_all(&block2).unwrap();
+        enc.flush().unwrap();
+        expected.extend_from_slice(&block2);
+        assert_eq!(enc.src_start, 98_304);
+        assert_eq!(enc.ext_dict_len, 0);
+
+        let block3 = patterned_bytes(65_536, 0x33);
+        enc.write_all(&block3).unwrap();
+        expected.extend_from_slice(&block3);
+        assert_eq!(enc.src_end, 163_840);
+
+        // One byte below the old trigger (`max_block_size + WINDOW_SIZE`), yet the full
+        // buffer span exceeds MAX_STREAM_OFFSET (32-bit isize::MAX).
+        enc.src_stream_offset = MAX_STREAM_OFFSET - 65_536 - WINDOW_SIZE - 1;
+        enc.compression_table.clear();
+        assert!(enc.src_stream_offset + enc.src_end > MAX_STREAM_OFFSET);
+
+        enc.flush().unwrap();
+        assert!(enc.src_stream_offset <= MAX_STREAM_OFFSET);
+        assert_eq!(enc.src_stream_offset, 163_840);
+
+        // Reference earlier patterns to confirm linked-mode compression remains valid.
+        let mut block4 = block3[..8_192].to_vec();
+        block4.extend_from_slice(&block2[..8_192]);
+        enc.write_all(&block4).unwrap();
+        expected.extend_from_slice(&block4);
+
+        let compressed = enc.finish().unwrap();
+        assert_frame_roundtrip(&compressed, &expected);
+    }
+
+    #[test]
+    fn linked_reposition_with_ext_dict_near_max_stream_offset() {
+        let cases = [
+            // Two 64 KiB flushes: ext_dict_len == WINDOW_SIZE, src_start == 0, src_end == 65_536.
+            (0usize, 65_536usize, 65_536usize),
+            // Extra 16 KiB flush: src_start == 16_384, ext_dict_len == 49_152, src_end == 81_920.
+            (16_384, 49_152, 81_920),
+            // Extra 40_000-byte flush: src_start == 40_000, ext_dict_len == 25_536, src_end == 105_536.
+            (40_000, 25_536, 105_536),
+        ];
+
+        for (prior_flush_len, expected_ext_dict_len, expected_src_end) in cases {
+            let frame_info = FrameInfo::new()
+                .block_mode(BlockMode::Linked)
+                .block_size(BlockSize::Max64KB)
+                .content_checksum(true);
+            let mut enc = FrameEncoder::with_frame_info(frame_info, Vec::new());
+            let mut expected = Vec::new();
+
+            let block1 = patterned_bytes(65_536, 0x44);
+            enc.write_all(&block1).unwrap();
+            enc.flush().unwrap();
+            expected.extend_from_slice(&block1);
+
+            let block2 = patterned_bytes(65_536, 0x55);
+            enc.write_all(&block2).unwrap();
+            enc.flush().unwrap();
+            expected.extend_from_slice(&block2);
+            assert_eq!(enc.ext_dict_len, WINDOW_SIZE);
+            assert_eq!(enc.src_start, 0);
+            assert_eq!(enc.src_end, 0);
+
+            if prior_flush_len > 0 {
+                let prior = patterned_bytes(prior_flush_len, 0x66);
+                enc.write_all(&prior).unwrap();
+                enc.flush().unwrap();
+                expected.extend_from_slice(&prior);
+            }
+            assert_eq!(enc.src_start, prior_flush_len);
+            assert_eq!(enc.ext_dict_len, expected_ext_dict_len);
+
+            let block3 = patterned_bytes(65_536, 0x77);
+            enc.write_all(&block3).unwrap();
+            expected.extend_from_slice(&block3);
+            assert_eq!(enc.src_end, expected_src_end);
+            assert_eq!(enc.src_end + enc.ext_dict_len, 65_536 + WINDOW_SIZE);
+
+            enc.src_stream_offset = MAX_STREAM_OFFSET - enc.src_end - enc.ext_dict_len;
+            assert_eq!(
+                enc.src_stream_offset + enc.src_end + enc.ext_dict_len,
+                MAX_STREAM_OFFSET
+            );
+
+            enc.flush().unwrap();
+            assert_eq!(enc.src_stream_offset, expected_ext_dict_len);
+            assert!(enc.src_stream_offset < MAX_STREAM_OFFSET);
+
+            let mut block4 = block3[..8_192].to_vec();
+            block4.extend_from_slice(&block2[block2.len() - 8_192..]);
+            enc.write_all(&block4).unwrap();
+            expected.extend_from_slice(&block4);
+
+            let compressed = enc.finish().unwrap();
+            assert_frame_roundtrip(&compressed, &expected);
+        }
+    }
 }
