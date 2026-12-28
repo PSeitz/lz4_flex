@@ -522,11 +522,11 @@ fn init_dict<T: HashTable>(dict: &mut T, dict_data: &mut &[u8]) {
     }
 }
 
-/// Returns the maximum output size of the compressed data.
-/// Can be used to preallocate capacity on the output vector
+/// Returns the maximum output size of the compressed data (`LZ4_COMPRESSBOUND`: `n + n / 255 + 16`).
+/// Can be used to preallocate capacity on the output vector.
 #[inline]
 pub const fn get_maximum_output_size(input_len: usize) -> usize {
-    16 + 4 + (input_len as u64 * 110 / 100) as usize
+    input_len.saturating_add(input_len / 255).saturating_add(16)
 }
 
 /// Compress all bytes of `input` into `output`.
