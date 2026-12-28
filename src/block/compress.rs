@@ -281,7 +281,6 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
     }
 
     let ext_dict_stream_offset = input_stream_offset - ext_dict.len();
-    let end_pos_check = input.len() - MFLIMIT;
     let mut literal_start = input_pos;
     let mut cur = input_pos;
 
@@ -314,18 +313,18 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
             cur = next_cur;
             next_cur += step_size;
 
-            // Same as cur + MFLIMIT > input.len()
-            if cur > end_pos_check {
+            // Same as cur + MFLIMIT > input.len(), and produces a fixed &[u8; MFLIMIT] so
+            // reading the hash batch below needs no bounds check.
+            let Some(cur_window) = input.get(cur..).and_then(|s| s.first_chunk::<MFLIMIT>()) else {
                 return Ok(handle_last_literals(
                     output,
                     output_pos,
                     input,
                     literal_start,
                 ));
-            }
+            };
             // Find a candidate in the dictionary with the hash of the current bytes.
-            // Bounds check is eliminated because cur <= input.len() - MFLIMIT.
-            let hash = T::get_hash_at(input, cur);
+            let hash = T::get_hash_at(cur_window, 0);
             candidate = dict.get_at(hash);
             dict.put_at(hash, cur + input_stream_offset);
 
@@ -365,7 +364,7 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
             }
             let cand_bytes: u32 = get_batch(candidate_source, candidate);
             // Bounds check is eliminated (reuses the load from get_hash_at above).
-            let curr_bytes: u32 = get_batch(input, cur);
+            let curr_bytes: u32 = get_batch(cur_window, 0);
 
             if cand_bytes == curr_bytes {
                 break;
@@ -421,18 +420,18 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
         // backtracking, and literal copy, writing just [token, offset] directly.
         // Hashing cur - 2 and cur together also lets the CPU overlap both loads and hashes.
         let checked_cur = loop {
-            if cur > end_pos_check {
+            let Some(cur_window) = input.get(cur..).and_then(|s| s.first_chunk::<MFLIMIT>()) else {
                 return Ok(handle_last_literals(
                     output,
                     output_pos,
                     input,
                     literal_start,
                 ));
-            }
+            };
             // saturating_sub lets the compiler see prev <= cur and skip bounds checks.
             let prev = cur.saturating_sub(2);
             let hash_prev = T::get_hash_at(input, prev);
-            let hash_cur = T::get_hash_at(input, cur);
+            let hash_cur = T::get_hash_at(cur_window, 0);
             dict.put_at(hash_prev, prev + input_stream_offset);
             let candidate = dict.get_at(hash_cur);
             let Some(candidate) = candidate.checked_sub(input_stream_offset) else {
@@ -452,7 +451,7 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
             if T::MAX_POS > MAX_DISTANCE && distance > MAX_DISTANCE {
                 break true;
             }
-            if get_batch(input, candidate) != get_batch(input, cur) {
+            if get_batch(input, candidate) != get_batch(cur_window, 0) {
                 break true;
             }
 
