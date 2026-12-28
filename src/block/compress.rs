@@ -557,19 +557,31 @@ pub fn compress_into_with_dict(
 
 #[cfg(feature = "alloc")]
 #[inline]
+fn checked_prepend_size(input_len: usize) -> u32 {
+    u32::try_from(input_len)
+        .expect("input length exceeds u32::MAX; cannot prepend 4-byte uncompressed size")
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
 fn compress_into_vec_with_dict<const USE_DICT: bool>(
     input: &[u8],
     prepend_size: bool,
     dict_data: &[u8],
 ) -> Vec<u8> {
+    let prepended_size = if prepend_size {
+        Some(checked_prepend_size(input.len()))
+    } else {
+        None
+    };
     let prepend_size_num_bytes = if prepend_size { 4 } else { 0 };
     let max_compressed_size = get_maximum_output_size(input.len()) + prepend_size_num_bytes;
     if USE_DICT && dict_data.len() < MINMATCH {
         return compress_into_vec_without_dict(input, prepend_size);
     }
     let mut compressed: Vec<u8> = vec![0u8; max_compressed_size];
-    let out = if prepend_size {
-        compressed[..4].copy_from_slice(&(input.len() as u32).to_le_bytes());
+    let out = if let Some(size) = prepended_size {
+        compressed[..4].copy_from_slice(&size.to_le_bytes());
         &mut compressed[4..]
     } else {
         &mut compressed
@@ -590,7 +602,12 @@ fn compress_into_vec_without_dict(input: &[u8], prepend_size: bool) -> Vec<u8> {
 }
 
 /// Compress all bytes of `input` into `output`. The uncompressed size will be prepended as a little
-/// endian u32. Can be used in conjunction with `decompress_size_prepended`
+/// endian u32. Can be used in conjunction with `decompress_size_prepended`.
+///
+/// # Panics
+///
+/// Panics if `input.len() > u32::MAX as usize`, because the uncompressed length cannot be encoded
+/// in the 4-byte little-endian size prefix.
 #[cfg(feature = "alloc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 #[inline]
@@ -615,7 +632,12 @@ pub fn compress_with_dict(input: &[u8], ext_dict: &[u8]) -> Vec<u8> {
 }
 
 /// Compress all bytes of `input` into `output`. The uncompressed size will be prepended as a little
-/// endian u32. Can be used in conjunction with `decompress_size_prepended_with_dict`
+/// endian u32. Can be used in conjunction with `decompress_size_prepended_with_dict`.
+///
+/// # Panics
+///
+/// Panics if `input.len() > u32::MAX as usize`, because the uncompressed length cannot be encoded
+/// in the 4-byte little-endian size prefix.
 #[cfg(feature = "alloc")]
 #[cfg_attr(docsrs, doc(cfg(feature = "alloc")))]
 #[inline]
@@ -927,5 +949,52 @@ mod tests {
         let decompressed =
             crate::block::decompress_size_prepended_with_dict(&compressed, &dict).unwrap();
         assert_eq!(decompressed, input);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn checked_prepend_size_accepts_u32_range() {
+        assert_eq!(checked_prepend_size(0), 0);
+        assert_eq!(checked_prepend_size(1234), 1234);
+        assert_eq!(checked_prepend_size(u32::MAX as usize), u32::MAX);
+    }
+
+    #[cfg(all(feature = "alloc", target_pointer_width = "64"))]
+    #[test]
+    #[should_panic(expected = "u32::MAX")]
+    fn checked_prepend_size_panics_above_u32_max() {
+        let _ = checked_prepend_size(u32::MAX as usize + 1);
+    }
+
+    #[cfg(all(feature = "alloc", target_pointer_width = "64"))]
+    #[test]
+    #[should_panic(expected = "u32::MAX")]
+    fn checked_prepend_size_panics_on_usize_max() {
+        let _ = checked_prepend_size(usize::MAX);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn compress_prepend_size_roundtrips_empty_and_short_dict() {
+        let compressed_empty = compress_prepend_size(b"");
+        assert_eq!(&compressed_empty[..4], &0u32.to_le_bytes());
+        assert_eq!(
+            crate::block::decompress_size_prepended(&compressed_empty).unwrap(),
+            b""
+        );
+
+        let input = b"hello world hello world";
+        let short_dict = b"ab";
+        assert!(short_dict.len() < MINMATCH);
+        let compressed_short_dict = compress_prepend_size_with_dict(input, short_dict);
+        assert_eq!(
+            &compressed_short_dict[..4],
+            &(input.len() as u32).to_le_bytes()
+        );
+        assert_eq!(
+            crate::block::decompress_size_prepended_with_dict(&compressed_short_dict, short_dict)
+                .unwrap(),
+            input
+        );
     }
 }
