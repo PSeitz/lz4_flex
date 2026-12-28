@@ -92,20 +92,14 @@ fn copy_overlapping(output: &mut [u8], pos: usize, start: usize, match_length: u
 /// Returns the number of bytes written (decompressed) into `output`.
 #[inline]
 pub(crate) fn decompress_internal<const USE_DICT: bool>(
-    mut input: &[u8],
+    input: &[u8],
     output: &mut [u8],
     initial_output_pos: usize,
     ext_dict: &[u8],
 ) -> Result<usize, DecompressError> {
     assert!(initial_output_pos <= output.len());
-    let mut output_pos = initial_output_pos;
-    const SAFE_INPUT_MARGIN: usize = 16 /* literal copy */ + 2 /* u16 match offset */;
-    let mut safe_output_margin = 16 /* literal copy */ + 18 /* match copy */;
-    if USE_DICT {
-        // In the dictionary case the output position is moved by the match length in the dictionary.
-        // This may be up to 17 bytes without exiting the loop. So we need to ensure that we have
-        // at least additional 17 bytes of space left in the output buffer in the fast loop.
-        safe_output_margin += 17;
+    if USE_DICT && (ext_dict.is_empty() || initial_output_pos >= super::WINDOW_SIZE) {
+        return decompress_internal::<false>(input, output, initial_output_pos, b"");
     }
 
     // Exhaust the decoder by reading and decompressing all blocks until the remaining buffer is
@@ -114,8 +108,51 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
     let Some((&first_token, rest)) = input.split_first() else {
         return Err(DecompressError::ExpectedAnotherByte);
     };
-    input = rest;
-    let mut token = first_token;
+    let end_pos = if USE_DICT {
+        decompress_loop_dict(rest, output, initial_output_pos, first_token, ext_dict)?
+    } else {
+        decompress_loop_no_dict(rest, output, initial_output_pos, first_token)?
+    };
+    Ok(end_pos - initial_output_pos)
+}
+
+#[inline(never)]
+fn decompress_loop_no_dict(
+    input: &[u8],
+    output: &mut [u8],
+    output_pos: usize,
+    token: u8,
+) -> Result<usize, DecompressError> {
+    decompress_loop::<false>(input, output, output_pos, token, b"")
+}
+
+#[inline(never)]
+fn decompress_loop_dict(
+    input: &[u8],
+    output: &mut [u8],
+    output_pos: usize,
+    token: u8,
+    ext_dict: &[u8],
+) -> Result<usize, DecompressError> {
+    decompress_loop::<true>(input, output, output_pos, token, ext_dict)
+}
+
+#[inline(always)]
+fn decompress_loop<const USE_DICT: bool>(
+    mut input: &[u8],
+    output: &mut [u8],
+    mut output_pos: usize,
+    mut token: u8,
+    ext_dict: &[u8],
+) -> Result<usize, DecompressError> {
+    const SAFE_INPUT_MARGIN: usize = 16 /* literal copy */ + 2 /* u16 match offset */;
+    let mut safe_output_margin = 16 /* literal copy */ + 18 /* match copy */;
+    if USE_DICT {
+        // In the dictionary case the output position is moved by the match length in the dictionary.
+        // This may be up to 17 bytes without exiting the loop. So we need to ensure that we have
+        // at least additional 17 bytes of space left in the output buffer in the fast loop.
+        safe_output_margin += 17;
+    }
 
     loop {
         // The token is divided into two 4-bit fields: the higher nibble is the literal length
@@ -156,7 +193,7 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
 
             if USE_DICT && offset > output_pos {
                 let copied =
-                    copy_from_dict(output, &mut output_pos, ext_dict, offset, match_length)?;
+                    copy_from_dict_fast(output, &mut output_pos, ext_dict, offset, match_length)?;
                 if copied == match_length {
                     continue;
                 }
@@ -195,6 +232,12 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
             output_pos += match_length;
 
             continue;
+        }
+
+        // Once 64 KB of output has been written, no 16-bit offset can reach ext_dict anymore.
+        // Hand off the rest of the block to the non-dictionary loop.
+        if USE_DICT && output_pos >= super::WINDOW_SIZE {
+            return decompress_loop_no_dict(input, output, output_pos, token);
         }
 
         // Now, we read the literals section.
@@ -284,7 +327,52 @@ pub(crate) fn decompress_internal<const USE_DICT: bool>(
             output_pos += match_length;
         }
     }
-    Ok(output_pos - initial_output_pos)
+    Ok(output_pos)
+}
+
+#[inline(always)]
+fn copy_from_dict_fast(
+    output: &mut [u8],
+    output_pos: &mut usize,
+    ext_dict: &[u8],
+    offset: usize,
+    match_length: usize,
+) -> Result<usize, DecompressError> {
+    debug_assert!(offset > *output_pos);
+    debug_assert!(match_length <= 18);
+    let dict_offset = ext_dict
+        .len()
+        .checked_sub(offset - *output_pos)
+        .ok_or_else(|| cold_err(DecompressError::OffsetOutOfBounds))?;
+    let dict_rem = ext_dict.len() - dict_offset;
+    let pos = *output_pos;
+    if dict_rem >= 18 {
+        if let Some(dst) = output.get_mut(pos..pos + 18) {
+            let src: &[u8; 18] = ext_dict[dict_offset..][..18].try_into().unwrap();
+            dst.copy_from_slice(src);
+            *output_pos = pos + match_length;
+            return Ok(match_length);
+        }
+    }
+    copy_from_dict_slow(output, output_pos, ext_dict, dict_offset, match_length)
+}
+
+#[inline]
+fn copy_from_dict_slow(
+    output: &mut [u8],
+    output_pos: &mut usize,
+    ext_dict: &[u8],
+    dict_offset: usize,
+    match_length: usize,
+) -> Result<usize, DecompressError> {
+    let dict_match_length = match_length.min(ext_dict.len() - dict_offset);
+    let ext_match = &ext_dict[dict_offset..dict_offset + dict_match_length];
+    crate::fastcpy::slice_copy(
+        ext_match,
+        &mut output[*output_pos..*output_pos + dict_match_length],
+    );
+    *output_pos += dict_match_length;
+    Ok(dict_match_length)
 }
 
 #[inline]
@@ -297,19 +385,11 @@ fn copy_from_dict(
 ) -> Result<usize, DecompressError> {
     // If we're here we know offset > output_pos
     debug_assert!(offset > *output_pos);
-    let (dict_offset, did_overflow) = ext_dict.len().overflowing_sub(offset - *output_pos);
-    if did_overflow {
-        return Err(DecompressError::OffsetOutOfBounds);
-    }
-    // Can't copy past ext_dict len, the match may cross dict and output
-    let dict_match_length = match_length.min(ext_dict.len() - dict_offset);
-    let ext_match = &ext_dict[dict_offset..dict_offset + dict_match_length];
-    crate::fastcpy::slice_copy(
-        ext_match,
-        &mut output[*output_pos..*output_pos + dict_match_length],
-    );
-    *output_pos += dict_match_length;
-    Ok(dict_match_length)
+    let dict_offset = ext_dict
+        .len()
+        .checked_sub(offset - *output_pos)
+        .ok_or_else(|| cold_err(DecompressError::OffsetOutOfBounds))?;
+    copy_from_dict_slow(output, output_pos, ext_dict, dict_offset, match_length)
 }
 
 #[cold]
@@ -614,5 +694,82 @@ mod test {
             decompress(&[0x0E, 0, 0, 0x70, 0, 0, 0, 0, 0, 0, 0], 256),
             Err(DecompressError::OffsetZero)
         ));
+    }
+
+    #[test]
+    fn dict_handoff_with_nonzero_initial_output_pos() {
+        let dict: Vec<u8> = (0..64u8).collect();
+
+        // Case 1: initial_output_pos just below WINDOW_SIZE, crosses WINDOW_SIZE,
+        // hits the slow-path handoff, and continues decoding in decompress_loop_no_dict.
+        let initial_pos = super::super::WINDOW_SIZE - 32;
+        let mut input = Vec::new();
+        // Seq 1 (fast path): 4 literals + 18-byte match reaching 20 bytes into ext_dict.
+        input.push((4 << 4) | (18 - 4));
+        input.extend_from_slice(b"ABCD");
+        let offset_to_dict = (initial_pos + 4 + 20) as u16;
+        input.extend_from_slice(&offset_to_dict.to_le_bytes());
+        // Seq 2 (slow path, match_len = 24): pushes output_pos past WINDOW_SIZE (65554).
+        input.push((4 << 4) | 15);
+        input.extend_from_slice(b"EFGH");
+        input.extend_from_slice(&4u16.to_le_bytes());
+        input.push(24 - 19);
+        // Seq 3 (slow path, match_len = 19): output_pos >= WINDOW_SIZE triggers handoff to no-dict.
+        input.push((4 << 4) | 15);
+        input.extend_from_slice(b"IJKL");
+        input.extend_from_slice(&14u16.to_le_bytes());
+        input.push(0);
+        // Seq 4 (fast path inside decompress_loop_no_dict): 4 literals + 10-byte prefix match.
+        input.push((4 << 4) | (10 - 4));
+        input.extend_from_slice(b"MNOP");
+        input.extend_from_slice(&12u16.to_le_bytes());
+        // Trailing literals.
+        input.push(8 << 4);
+        input.extend_from_slice(b"01234567");
+
+        let mut output = vec![0xAAu8; initial_pos + 256];
+        let written = decompress_internal::<true>(&input, &mut output, initial_pos, &dict).unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"ABCD");
+        expected.extend_from_slice(&dict[dict.len() - 20..dict.len() - 2]);
+        expected.extend_from_slice(b"EFGH");
+        for _ in 0..6 {
+            expected.extend_from_slice(b"EFGH");
+        }
+        expected.extend_from_slice(b"IJKL");
+        let start3 = expected.len() - 14;
+        for i in 0..19 {
+            expected.push(expected[start3 + i]);
+        }
+        expected.extend_from_slice(b"MNOP");
+        let start4 = expected.len() - 12;
+        for i in 0..10 {
+            expected.push(expected[start4 + i]);
+        }
+        expected.extend_from_slice(b"01234567");
+
+        assert_eq!(written, expected.len());
+        assert_eq!(&output[initial_pos..initial_pos + written], &expected[..]);
+
+        // Case 2: initial_output_pos >= WINDOW_SIZE takes immediate early dispatch.
+        let initial_pos_at_window = super::super::WINDOW_SIZE;
+        let mut input2 = Vec::new();
+        input2.push((4 << 4) | (8 - 4));
+        input2.extend_from_slice(b"WXYZ");
+        input2.extend_from_slice(&4u16.to_le_bytes());
+        input2.push(5 << 4);
+        input2.extend_from_slice(b"12345");
+
+        let mut output2 = vec![0xBBu8; initial_pos_at_window + 64];
+        let written2 =
+            decompress_internal::<true>(&input2, &mut output2, initial_pos_at_window, &dict)
+                .unwrap();
+        let expected2 = b"WXYZWXYZWXYZ12345";
+        assert_eq!(written2, expected2.len());
+        assert_eq!(
+            &output2[initial_pos_at_window..initial_pos_at_window + written2],
+            &expected2[..]
+        );
     }
 }

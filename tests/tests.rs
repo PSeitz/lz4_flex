@@ -740,18 +740,36 @@ mod proptest_decompress {
         ]
     }
 
-    fn match_length_strategy() -> impl Strategy<Value = usize> {
-        prop_oneof![
-            3 => Just(4usize),
-            4 => 5usize..=15,
-            4 => Just(16usize),
-            4 => Just(17usize),
-            4 => Just(18usize),
-            3 => Just(19usize),
-            2 => 20usize..=32,
-            2 => 33usize..=64,
-            1 => 65usize..=280,
-        ]
+    fn match_length_strategy(allow_dict: bool) -> impl Strategy<Value = usize> {
+        if allow_dict {
+            prop_oneof![
+                3 => Just(4usize),
+                4 => 5usize..=15,
+                4 => Just(16usize),
+                4 => Just(17usize),
+                4 => Just(18usize),
+                3 => Just(19usize),
+                2 => 20usize..=32,
+                2 => 33usize..=64,
+                1 => 65usize..=280,
+                // Exercises the 64 KiB (WINDOW_SIZE) handoff from dict to no-dict loop.
+                1 => 65_480usize..=65_600,
+            ]
+            .boxed()
+        } else {
+            prop_oneof![
+                3 => Just(4usize),
+                4 => 5usize..=15,
+                4 => Just(16usize),
+                4 => Just(17usize),
+                4 => Just(18usize),
+                3 => Just(19usize),
+                2 => 20usize..=32,
+                2 => 33usize..=64,
+                1 => 65usize..=280,
+            ]
+            .boxed()
+        }
     }
 
     fn offset_choice_strategy(allow_dict: bool) -> impl Strategy<Value = OffsetChoice> {
@@ -783,7 +801,7 @@ mod proptest_decompress {
     fn sequence_strategy(allow_dict: bool) -> impl Strategy<Value = SequenceSpec> {
         (
             literal_length_strategy(),
-            match_length_strategy(),
+            match_length_strategy(allow_dict),
             offset_choice_strategy(allow_dict),
             any::<u8>(),
         )
