@@ -695,4 +695,81 @@ mod test {
             Err(DecompressError::OffsetZero)
         ));
     }
+
+    #[test]
+    fn dict_handoff_with_nonzero_initial_output_pos() {
+        let dict: Vec<u8> = (0..64u8).collect();
+
+        // Case 1: initial_output_pos just below WINDOW_SIZE, crosses WINDOW_SIZE,
+        // hits the slow-path handoff, and continues decoding in decompress_loop_no_dict.
+        let initial_pos = super::super::WINDOW_SIZE - 32;
+        let mut input = Vec::new();
+        // Seq 1 (fast path): 4 literals + 18-byte match reaching 20 bytes into ext_dict.
+        input.push((4 << 4) | (18 - 4));
+        input.extend_from_slice(b"ABCD");
+        let offset_to_dict = (initial_pos + 4 + 20) as u16;
+        input.extend_from_slice(&offset_to_dict.to_le_bytes());
+        // Seq 2 (slow path, match_len = 24): pushes output_pos past WINDOW_SIZE (65554).
+        input.push((4 << 4) | 15);
+        input.extend_from_slice(b"EFGH");
+        input.extend_from_slice(&4u16.to_le_bytes());
+        input.push(24 - 19);
+        // Seq 3 (slow path, match_len = 19): output_pos >= WINDOW_SIZE triggers handoff to no-dict.
+        input.push((4 << 4) | 15);
+        input.extend_from_slice(b"IJKL");
+        input.extend_from_slice(&14u16.to_le_bytes());
+        input.push(0);
+        // Seq 4 (fast path inside decompress_loop_no_dict): 4 literals + 10-byte prefix match.
+        input.push((4 << 4) | (10 - 4));
+        input.extend_from_slice(b"MNOP");
+        input.extend_from_slice(&12u16.to_le_bytes());
+        // Trailing literals.
+        input.push(8 << 4);
+        input.extend_from_slice(b"01234567");
+
+        let mut output = vec![0xAAu8; initial_pos + 256];
+        let written = decompress_internal::<true>(&input, &mut output, initial_pos, &dict).unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"ABCD");
+        expected.extend_from_slice(&dict[dict.len() - 20..dict.len() - 2]);
+        expected.extend_from_slice(b"EFGH");
+        for _ in 0..6 {
+            expected.extend_from_slice(b"EFGH");
+        }
+        expected.extend_from_slice(b"IJKL");
+        let start3 = expected.len() - 14;
+        for i in 0..19 {
+            expected.push(expected[start3 + i]);
+        }
+        expected.extend_from_slice(b"MNOP");
+        let start4 = expected.len() - 12;
+        for i in 0..10 {
+            expected.push(expected[start4 + i]);
+        }
+        expected.extend_from_slice(b"01234567");
+
+        assert_eq!(written, expected.len());
+        assert_eq!(&output[initial_pos..initial_pos + written], &expected[..]);
+
+        // Case 2: initial_output_pos >= WINDOW_SIZE takes immediate early dispatch.
+        let initial_pos_at_window = super::super::WINDOW_SIZE;
+        let mut input2 = Vec::new();
+        input2.push((4 << 4) | (8 - 4));
+        input2.extend_from_slice(b"WXYZ");
+        input2.extend_from_slice(&4u16.to_le_bytes());
+        input2.push(5 << 4);
+        input2.extend_from_slice(b"12345");
+
+        let mut output2 = vec![0xBBu8; initial_pos_at_window + 64];
+        let written2 =
+            decompress_internal::<true>(&input2, &mut output2, initial_pos_at_window, &dict)
+                .unwrap();
+        let expected2 = b"WXYZWXYZWXYZ12345";
+        assert_eq!(written2, expected2.len());
+        assert_eq!(
+            &output2[initial_pos_at_window..initial_pos_at_window + written2],
+            &expected2[..]
+        );
+    }
 }
