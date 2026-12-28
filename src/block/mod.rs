@@ -155,7 +155,7 @@ impl Error for CompressError {}
 /// An LZ4 block expands at most 255x: literals are copied 1:1, a match costs at least 3 bytes
 /// (token and offset) for at most 19 bytes of output, and every additional match length byte
 /// adds at most 255 bytes of output.
-const MAX_EXPANSION: usize = 255;
+pub(crate) const MAX_EXPANSION: usize = 255;
 
 /// This can be used in conjunction with `decompress_size_prepended`.
 /// It will read the first 4 bytes as little-endian encoded length, and return
