@@ -167,15 +167,32 @@ fn write_literals_and_match_long(
     written
 }
 
-/// Handle the last bytes from the input as literals and return total bytes written.
+fn literal_cost(len: usize) -> usize {
+    1 + len + if len < 15 { 0 } else { (len - 15) / 255 + 1 }
+}
+
+fn fitting_literals(capacity: usize, remaining: usize) -> usize {
+    let mut len = remaining.min(capacity.saturating_sub(1));
+    while literal_cost(len) > capacity && len != 0 {
+        len = len.saturating_sub(literal_cost(len) - capacity);
+    }
+    len
+}
+
+/// Write the last literals and return the input and output end positions.
 #[cold]
-fn handle_last_literals(
+fn handle_last_literals<const LIMITED: bool>(
     output: &mut [u8],
     mut output_pos: usize,
     input: &[u8],
     start: usize,
-) -> usize {
-    let lit_len = input.len() - start;
+) -> (usize, usize) {
+    let end = if LIMITED {
+        start + fitting_literals(output.len() - output_pos, input.len() - start)
+    } else {
+        input.len()
+    };
+    let lit_len = end - start;
 
     let token = token_from_literal(lit_len);
     output[output_pos] = token;
@@ -184,8 +201,8 @@ fn handle_last_literals(
         output_pos = write_integer(output, output_pos, lit_len - 0xF);
     }
     // Now, write the actual literals.
-    output[output_pos..][..lit_len].copy_from_slice(&input[start..]);
-    output_pos + lit_len
+    output[output_pos..][..lit_len].copy_from_slice(&input[start..end]);
+    (end, output_pos + lit_len)
 }
 
 /// Moves the cursors back as long as the bytes match, to find additional bytes in a duplicate
@@ -246,9 +263,7 @@ fn write_only_match(output: &mut [u8], offset: u16, duplicate_length: usize) -> 
 /// - `USE_DICT`: When true, supports external dictionaries, prefixes, and streaming blocks
 ///   (non-zero `input_pos` or `input_stream_offset`). When false, compiles a simpler loop
 ///   for compressing a single block.
-// Intentionally avoid inlining.
-// Empirical tests revealed it to be rarely better but often significantly detrimental.
-#[inline(never)]
+#[inline]
 pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
     input: &[u8],
     input_pos: usize,
@@ -257,6 +272,31 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
     ext_dict: &[u8],
     input_stream_offset: usize,
 ) -> Result<usize, CompressError> {
+    compress_internal_bounded::<T, USE_DICT, false>(
+        input,
+        input_pos,
+        output,
+        dict,
+        ext_dict,
+        input_stream_offset,
+    )
+    .map(|(_, written)| written)
+}
+
+// Intentionally avoid inlining.
+// Empirical tests revealed it to be rarely better but often significantly detrimental.
+#[inline(never)]
+fn compress_internal_bounded<T: HashTable, const USE_DICT: bool, const LIMITED: bool>(
+    input: &[u8],
+    input_pos: usize,
+    output: &mut [u8],
+    dict: &mut T,
+    ext_dict: &[u8],
+    input_stream_offset: usize,
+) -> Result<(usize, usize), CompressError> {
+    if LIMITED {
+        assert!(!USE_DICT && input_pos == 0 && input_stream_offset == 0);
+    }
     let input_stream_offset = if USE_DICT { input_stream_offset } else { 0 };
     debug_assert!(USE_DICT || input.len() <= T::MAX_POS);
     assert!(input_pos <= input.len());
@@ -271,13 +311,17 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
     } else {
         assert!(ext_dict.is_empty());
     }
-    if output.len() < get_maximum_output_size(input.len() - input_pos) {
+    if output.is_empty()
+        || (!LIMITED && output.len() < get_maximum_output_size(input.len() - input_pos))
+    {
         return Err(CompressError::OutputTooSmall);
     }
 
     let mut output_pos = 0usize;
     if input.len() - input_pos < LZ4_MIN_LENGTH {
-        return Ok(handle_last_literals(output, output_pos, input, input_pos));
+        return Ok(handle_last_literals::<LIMITED>(
+            output, output_pos, input, input_pos,
+        ));
     }
 
     let ext_dict_stream_offset = input_stream_offset - ext_dict.len();
@@ -296,7 +340,12 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
     // Kept outside the loop so the consecutive-match loop can start the next search after one
     // failed check.
     let mut non_match_count = 1 << INCREASE_STEPSIZE_BITSHIFT;
-    loop {
+    'search: loop {
+        let end_pos_check = if LIMITED {
+            end_pos_check.min(literal_start + (output.len() - output_pos).saturating_sub(8))
+        } else {
+            end_pos_check
+        };
         // Read the next block into two sections, the literals and the duplicates.
         let mut step_size;
         let mut candidate;
@@ -316,12 +365,7 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
 
             // Same as cur + MFLIMIT > input.len()
             if cur > end_pos_check {
-                return Ok(handle_last_literals(
-                    output,
-                    output_pos,
-                    input,
-                    literal_start,
-                ));
+                break 'search;
             }
             // Find a candidate in the dictionary with the hash of the current bytes.
             // Bounds check is eliminated because cur <= input.len() - MFLIMIT.
@@ -388,6 +432,46 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
         // Generate the higher half of the token.
         cur += MINMATCH;
         candidate += MINMATCH;
+        if LIMITED {
+            let remaining = output.len() - output_pos;
+            // Reserve the offset, final token, and at least five final literals.
+            let cost = literal_cost(literals.len()) + 2 + 1;
+            let Some(extra) = remaining.checked_sub(cost + super::LAST_LITERALS) else {
+                break;
+            };
+            let max_duplicate_length = extra.saturating_mul(255).saturating_add(14);
+            // count_same_bytes excludes END_OFFSET bytes from its input.
+            let scan_end = cur
+                .saturating_add(max_duplicate_length)
+                .saturating_add(END_OFFSET)
+                .min(input.len());
+            let duplicate_length =
+                count_same_bytes(&input[..scan_end], &mut cur, candidate_source, candidate);
+            // Short matches must start at least 12 bytes before the block end.
+            let tail = (MFLIMIT - MINMATCH)
+                .saturating_sub(duplicate_length)
+                .max(super::LAST_LITERALS);
+            if cost + tail > remaining {
+                break;
+            }
+
+            // The fast 16-byte copy can touch bytes beyond the returned length.
+            output_pos += write_literals_and_match_long(
+                &mut output[output_pos..],
+                literals,
+                offset,
+                duplicate_length,
+            );
+            literal_start = cur;
+            if duplicate_length == max_duplicate_length {
+                break;
+            }
+
+            // Recheck the budget even for a consecutive match with no literals.
+            dict.put_at(T::get_hash_at(input, cur - 2), cur - 2);
+            non_match_count = 1 << INCREASE_STEPSIZE_BITSHIFT;
+            continue;
+        }
         let duplicate_length = count_same_bytes(input, &mut cur, candidate_source, candidate);
 
         // Write token, literals, offset, and match length.
@@ -422,12 +506,7 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
         // Hashing cur - 2 and cur together also lets the CPU overlap both loads and hashes.
         let checked_cur = loop {
             if cur > end_pos_check {
-                return Ok(handle_last_literals(
-                    output,
-                    output_pos,
-                    input,
-                    literal_start,
-                ));
+                break 'search;
             }
             // saturating_sub lets the compiler see prev <= cur and skip bounds checks.
             let prev = cur.saturating_sub(2);
@@ -470,6 +549,12 @@ pub(crate) fn compress_internal<T: HashTable, const USE_DICT: bool>(
             non_match_count = 1 << INCREASE_STEPSIZE_BITSHIFT;
         }
     }
+    Ok(handle_last_literals::<LIMITED>(
+        output,
+        output_pos,
+        input,
+        literal_start,
+    ))
 }
 
 /// Compress all bytes of `input` into `output`.
@@ -696,6 +781,31 @@ pub fn compress_into_with_table(
     output: &mut [u8],
     table: &mut CompressTable,
 ) -> Result<usize, CompressError> {
+    compress_with_table_internal::<false>(input, output, table).map(|(_, written)| written)
+}
+
+/// Encodes an independent prefix into a bounded output, returning (consumed, written).
+///
+/// Clears table history on every call while reusing its storage.
+/// Small tables are upgraded for large inputs as in [`compress_into_with_table`],
+/// and are not downgraded automatically.
+/// Zero consumed bytes are possible if only the empty block fits.
+/// An empty output returns [`CompressError::OutputTooSmall`].
+#[inline]
+pub fn compress_prefix_into_with_table(
+    input: &[u8],
+    output: &mut [u8],
+    table: &mut CompressTable,
+) -> Result<(usize, usize), CompressError> {
+    compress_with_table_internal::<true>(input, output, table)
+}
+
+#[inline]
+fn compress_with_table_internal<const LIMITED: bool>(
+    input: &[u8],
+    output: &mut [u8],
+    table: &mut CompressTable,
+) -> Result<(usize, usize), CompressError> {
     if input.len() >= u16::MAX as usize && matches!(table, CompressTable::Small(_)) {
         *table = CompressTable::Large(HashTable4K::new());
     }
@@ -703,11 +813,11 @@ pub fn compress_into_with_table(
     match table {
         CompressTable::Small(dict) => {
             dict.clear();
-            compress_internal::<_, false>(input, 0, output, dict, b"", 0)
+            compress_internal_bounded::<_, false, LIMITED>(input, 0, output, dict, b"", 0)
         }
         CompressTable::Large(dict) => {
             dict.clear();
-            compress_internal::<_, false>(input, 0, output, dict, b"", 0)
+            compress_internal_bounded::<_, false, LIMITED>(input, 0, output, dict, b"", 0)
         }
     }
 }
@@ -715,6 +825,163 @@ pub fn compress_into_with_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_match_budget_boundaries() {
+        let mut table = CompressTable::small();
+        // Zero, one, and two match-length extension bytes.
+        for (capacity, match_end) in [(10, 19), (11, 274), (12, 529)] {
+            for mismatch in [match_end - 1, match_end, match_end + 1] {
+                let mut input = vec![b'a'; match_end + 8];
+                input[mismatch] = b'b';
+                let mut output = vec![0; capacity];
+                let (used, written) =
+                    compress_prefix_into_with_table(&input, &mut output, &mut table).unwrap();
+                assert_eq!((used, written), (mismatch.min(match_end) + 5, capacity));
+                assert_eq!(output[0] >> 4, 1);
+                assert!(used > MFLIMIT);
+                assert_eq!(output[written - 6], 0x50);
+                assert_eq!(
+                    crate::block::decompress(&output[..written], used).unwrap(),
+                    input[..used]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_roundtrips_and_reuses_tables() {
+        let mut seed = 7u32;
+        let random: Vec<_> = (0..(1 << 20))
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let repeated: Vec<_> = (0..(1 << 20)).map(|i| (i % 251) as u8).collect();
+        let zeros = vec![0; 1 << 20];
+        let mut mixed = random.clone();
+        for chunk in mixed.chunks_mut(8192) {
+            chunk.copy_within(..4096, 4096);
+        }
+        for large in [false, true] {
+            let mut table = if large {
+                CompressTable::large()
+            } else {
+                CompressTable::small()
+            };
+            for input in [
+                &random[..0],
+                &random[..1],
+                &zeros[..12],
+                &zeros[..13],
+                &zeros[..14],
+                &zeros[..32],
+                b"abcde12345abcdeabcdeabcdeabcdeabcde", // consecutive matches
+                &random[..65534],
+                &random[..65535],
+                &random[..65536],
+                &random[..65537],
+                &random[..],
+                &mixed[..],
+                &repeated[..],
+                &zeros[..],
+                &mixed[..4096],
+                &repeated[..4096],
+            ] {
+                for capacity in [
+                    1,
+                    2,
+                    9,
+                    10,
+                    11,
+                    15,
+                    16,
+                    17,
+                    21,
+                    22,
+                    269,
+                    270,
+                    271,
+                    4096,
+                    65536,
+                    131072,
+                    get_maximum_output_size(input.len()),
+                ] {
+                    let mut output = vec![0xa5; capacity + 1];
+                    let expected_large = matches!(table, CompressTable::Large(_))
+                        || input.len() >= u16::MAX as usize;
+                    let result =
+                        compress_prefix_into_with_table(input, &mut output[..capacity], &mut table)
+                            .unwrap();
+                    let (used, written) = result;
+                    assert_eq!(matches!(table, CompressTable::Large(_)), expected_large);
+                    assert!(used <= input.len() && written <= capacity);
+                    if capacity >= get_maximum_output_size(input.len()) {
+                        assert_eq!(used, input.len());
+                    }
+                    assert!(output[written..].iter().all(|&byte| byte == 0xa5));
+                    if capacity == 1 {
+                        assert_eq!(result, (0, 1));
+                    }
+                    assert_eq!(
+                        crate::block::decompress(&output[..written], used).unwrap(),
+                        input[..used],
+                    );
+                    #[cfg(not(miri))]
+                    {
+                        let mut decoded = vec![0; used];
+                        assert_eq!(
+                            lzzzz::lz4::decompress(&output[..written], &mut decoded).unwrap(),
+                            used,
+                        );
+                        assert_eq!(decoded, input[..used]);
+                    }
+                    let mut fresh = if expected_large {
+                        CompressTable::large()
+                    } else {
+                        CompressTable::small()
+                    };
+                    let mut expected = vec![0; capacity];
+                    assert_eq!(
+                        compress_prefix_into_with_table(input, &mut expected, &mut fresh).unwrap(),
+                        result,
+                    );
+                    assert_eq!(&output[..written], &expected[..written]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_rejects_empty_output_without_writing() {
+        for mut table in [CompressTable::small(), CompressTable::large()] {
+            let mut output = [0xa5; 16];
+            assert!(matches!(
+                compress_prefix_into_with_table(b"prefix", &mut output[..0], &mut table),
+                Err(CompressError::OutputTooSmall),
+            ));
+            assert_eq!(output, [0xa5; 16]);
+            assert_eq!(
+                compress_prefix_into_with_table(&[], &mut output, &mut table).unwrap(),
+                (0, 1),
+            );
+            assert_eq!(output[0], 0);
+        }
+    }
+
+    #[test]
+    fn prefix_literal_cost_boundaries() {
+        for capacity in 1..=512 {
+            for remaining in [0, 1, 14, 15, 16, 269, 270, 271, 65536] {
+                let len = fitting_literals(capacity, remaining);
+                assert!(len <= remaining && literal_cost(len) <= capacity);
+                assert!(len > 0 || remaining == 0 || capacity == 1);
+            }
+        }
+    }
 
     #[test]
     fn test_count_same_bytes() {
